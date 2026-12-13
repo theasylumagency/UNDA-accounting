@@ -1,0 +1,9 @@
+[Unit]
+Description=UNDA isolated bank reader
+[Socket]
+ListenStream=/run/unda-bank-v2.sock
+SocketMode=0660
+SocketGroup=unda
+RemoveOnStop=yes
+[Install]
+WantedBy=sockets.target

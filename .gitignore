@@ -1,0 +1,11 @@
+.env*
+*.cred
+*.pem
+*.dump
+*.log
+*.xlsx
+*.csv
+node_modules/
+.next/
+.local/
+*.tsbuildinfo

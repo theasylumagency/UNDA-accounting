@@ -1,0 +1,128 @@
+// No vendor token or full IBAN crosses the return boundary. All amounts are integer tetri.
+import {createCipheriv,createDecipheriv,createHmac,randomBytes,createHash} from 'node:crypto'
+import {setTimeout as wait} from 'node:timers/promises'
+export class Refusal extends Error {
+  constructor(code,retry=0){super(code);this.retry=retry}
+}
+const requireThat=(ok,code='format')=>{if(!ok)throw new Refusal(code)}
+const compact=v=>String(v??'').replace(/[\u0000-\u001f\u007f]/g,' ').trim()
+const mask=v=>compact(v).replace(/GE\d{2}[A-Z]{2}\d{16}|\d{9,}/gi,'••••').slice(0,450)
+const clean=v=>compact(v).toUpperCase().replace(/\s/g,'')
+const hash=v=>createHash('sha256').update(v).digest('hex')
+function tetri(v){
+  requireThat(['string','number'].includes(typeof v)&&/^-?\d{1,12}(?:\.\d{1,2}0*)?$/.test(String(v)))
+  const [whole,frac='']=String(v).replace('-','').split('.')
+  return (Number(whole)*100+Number(frac.padEnd(2,'0').slice(0,2)))*(Number(v)<0?-1:1)
+}
+function verified(bank,raw){
+  const iban=clean(raw?.iban),id=raw?.id,secret=raw?.secret
+  requireThat(/^GE\d{2}(?:TB|BG)\d{16}$/.test(iban)&&iban.slice(4,6)===(bank==='TBC'?'TB':'BG')&&
+    BigInt((iban.slice(4)+iban.slice(0,4)).replace(/[A-Z]/g,c=>String(c.charCodeAt(0)-55)))%97n===1n,'iban')
+  requireThat([id,secret].every(v=>typeof v==='string'&&/^[!-~]{1,2048}$/.test(v))&&!id.includes(':'),'credentials')
+  return {iban,id,secret}
+}
+function seal(k,context,data){
+  const iv=randomBytes(12),cipher=createCipheriv('aes-256-gcm',k,iv)
+  cipher.setAAD(Buffer.from(context))
+  const output=Buffer.concat([cipher.update(JSON.stringify(data)),cipher.final()])
+  return Buffer.concat([iv,cipher.getAuthTag(),output]).toString('base64')
+}
+function open(k,context,value){
+  try{
+    const b=Buffer.from(value,'base64'),cipher=createDecipheriv('aes-256-gcm',k,b.subarray(0,12))
+    cipher.setAAD(Buffer.from(context));cipher.setAuthTag(b.subarray(12,28))
+    return JSON.parse(Buffer.concat([cipher.update(b.subarray(28)),cipher.final()]).toString())
+  }catch{throw new Refusal('locked')}
+}
+export function interval(now=new Date()){
+  const end=new Date(now.valueOf()+4*3600000).toISOString().slice(0,10)
+  const first=new Date(end.slice(0,7)+'-01T00:00:00Z')
+  first.setUTCMonth(first.getUTCMonth()-1)
+  return {from:first.toISOString().slice(0,10),to:end}
+}
+const TBC='https://api.tbcbank.ge', BOG='https://api.businessonline.ge/api',AUTH='https://account.bog.ge/auth/realms/bog/protocol/openid-connect/token'
+const lower=v=>Object.fromEntries(Object.entries(v??{}).map(([k,value])=>[k.toLowerCase(),value]))
+const validId=v=>typeof v==='string'?v.trim().length>0&&v.length<180:Number.isSafeInteger(v)
+async function readJson(fetcher,url,authorization,body){
+  const res=await fetcher(url,{method:body?'POST':'GET',redirect:'error',cache:'no-store',
+    headers:{Accept:'application/json',Authorization:authorization,...(body?{'Content-Type':'application/x-www-form-urlencoded'}:{})},
+    body:body||undefined,signal:AbortSignal.timeout(20000)})
+  if(res.status===429)throw new Refusal('rate',Math.max(61,Math.min(3600,Number(res.headers.get('retry-after'))||61)))
+  requireThat(res.status===200,[400,401,403].includes(res.status)?'permission':'provider')
+  const chunks=[];let n=0
+  for await(const block of res.body){n+=block.length;requireThat(n<=8e6,'limit');chunks.push(block)}
+  // Large entry IDs must not be silently rounded by JSON.parse.
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'),(key,value,ctx)=>
+    typeof value==='number'&&(!Number.isSafeInteger(value)||/amount|balance/i.test(key))&&ctx?.source?ctx.source:value)
+}
+export async function fetchAccount(req,master,fetcher=fetch,now=new Date(),pace=wait){
+  const {company,bank}=req
+  requireThat(/^[a-f0-9-]{36}$/.test(company)&&['TBC','BOG'].includes(bank)&&master.length===32)
+  const ctx='unda:v2:'+company+':'+bank
+  const creds=verified(bank,req.sealed?open(master,ctx,req.sealed):req.credentials)
+  const {iban,id,secret}=creds,tbc=bank==='TBC'
+  const account=v=>v?createHmac('sha256',master).update('account:'+company+':'+clean(v)).digest('hex'):''
+  const {from,to}=interval(now)
+  const params=new URLSearchParams({grant_type:'client_credentials',...(tbc?{scope:'bab_accounts'}:{client_id:id,client_secret:secret})})
+  const token=await readJson(fetcher,tbc?TBC+'/oauth/token':AUTH,'Basic '+Buffer.from(id+':'+secret).toString('base64'),params)
+  requireThat(typeof token.access_token==='string'&&/^[!-~]{1,32768}$/.test(token.access_token)&&
+    (!token.token_type||String(token.token_type).toLowerCase()==='bearer'),'permission')
+  if(tbc)requireThat(token.scope?.trim()==='bab_accounts','scope')
+  const get=path=>readJson(fetcher,(tbc?TBC:BOG)+path,'Bearer '+token.access_token)
+  const rows=[],seen=new Set()
+  function add(rawId,date,amount,authorized,memo,partner,other,kind,foreign){
+    requireThat(validId(rawId)&&typeof date==='string'&&amount!==0&&Number.isSafeInteger(amount))
+    const day=date.slice(0,10),ref=hash(bank+':'+iban+':'+String(rawId))
+    requireThat(day>=from&&day<=to&&/^\d{4}-\d\d-\d\d$/.test(day)&&new Date(day).toISOString().slice(0,10)===day&&!seen.has(ref),'incomplete')
+    seen.add(ref)
+    const row={ref,day,amount,authorized,memo:mask(memo),partner:mask(partner),other:account(other),kind:Number.isInteger(kind)?kind:null,foreign:!!foreign}
+    rows.push({...row,fp:hash(JSON.stringify(row))})
+  }
+  if(tbc){
+    let total
+    for(let page=0;page<40;page++){
+      const params=new URLSearchParams({AccountNumber:iban,AccountCurrencyCode:'GEL',PeriodFrom:from+'T00:00:00',PeriodTo:to+'T23:59:59',PageIndex:String(page),PageSize:'700'})
+      const data=await get('/bab/v1/accounts/movements?'+params)
+      if(page===0)total=data.total
+      requireThat(Number.isInteger(total)&&total>=0&&total<=20000&&total===data.total&&Array.isArray(data.transactions),'incomplete')
+      for(const r of data.transactions){
+        requireThat(r.currency==='GEL'&&(!r.customerAccountInfo?.accountIban||clean(r.customerAccountInfo.accountIban)===iban)&&
+          typeof r.isDebit==='boolean'&&[0,1,2].includes(r.statusCode),'account')
+        const amount=tetri(r.amount);requireThat(amount>0)
+        const p=r.partnerAccountInfo,other=p?.accountIban
+        add(r.movementId,r.date,(r.isDebit?-1:1)*amount,r.statusCode===0,r.purpose||r.additionalDescription,p?.partnerName,
+          other,r.transactionType,other&&/^[A-Z]{2}\d\d/.test(other)&&!other.startsWith('GE'))
+      }
+      if(rows.length===total)break
+      requireThat(data.transactions.length>0&&rows.length<total&&page<39,'incomplete')
+    }
+  }else{
+    const root='/v2/statement/'+iban+'/GEL/'
+    let result=lower(await get(root+from+'/'+to)),page=1
+    const total=result.totalcount,statement=result.id
+    requireThat(Number.isInteger(total)&&total>=0&&total<=20000,'incomplete')
+    for(;;){
+      if(total===0&&result.records===null)result.records=[]
+      requireThat(result.totalcount===total&&Array.isArray(result.records)&&
+        (result.count==null||result.count===result.records.length),'incomplete')
+      for(const record of result.records){
+        const r=lower(record)
+        requireThat(clean(r.entryaccountnumber)===iban&&(!r.entrycurrency||r.entrycurrency==='GEL'),'account')
+        const debit=tetri(r.entryamountdebit??0),credit=tetri(r.entryamountcredit??0)
+        requireThat(debit>=0&&credit>=0&&((debit>0)!==(credit>0)))
+        const p=lower(debit?r.beneficiarydetails:r.senderdetails),other=p.accountnumber
+        add(r.entryid,r.entrydate,credit-debit,true,r.entrycomment||r.documentnomination||r.documentinformation,p.name,
+           other,null,(other&&/^[A-Z]{2}\d\d/.test(other)&&!other.startsWith('GE'))||
+           [r.documentsourcecurrency,r.documentdestinationcurrency].some(c=>c&&c!=='GEL'))
+      }
+      if(rows.length===total)break
+      requireThat(rows.length<total&&result.records.length>0&&/^\d+$/.test(String(statement))&&page<25,'incomplete')
+      await pace(275)
+      result=lower(await get(root+statement+'/'+(++page)))
+    }
+  }
+  const balance=await get(tbc?'/bab/v1/accounts/'+iban+'/balances/GEL':'/accounts/'+iban+'/GEL')
+  if(tbc)requireThat(balance.currency==='GEL','account')
+  const available=tetri(lower(balance).availablebalance)
+  return {sealed:req.sealed||seal(master,ctx,creds),account:account(iban),tail:iban.slice(-4),available,from,to,rows}
+}

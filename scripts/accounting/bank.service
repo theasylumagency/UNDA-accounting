@@ -1,0 +1,23 @@
+[Unit]
+Description=UNDA account-only bank access
+After=network-online.target
+[Service]
+DynamicUser=yes
+ExecStart=/usr/local/bin/node /opt/unda-bank-v2/broker.mjs
+LoadCredentialEncrypted=unda-accounting:/etc/unda-bank-v2/master.cred
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+UMask=0077
+LimitCORE=0
+TasksMax=64
+MemoryMax=420M
+StandardOutput=null
+StandardError=null

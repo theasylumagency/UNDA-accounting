@@ -1,0 +1,66 @@
+import test from 'node:test'
+import {bind} from '../scripts/accounting/enrol.mjs'
+import assert from 'node:assert/strict'
+import {readFile} from 'node:fs/promises'
+import {identity,grants,action} from '../src/lib/accounting/store'
+import type {Pool} from 'pg'
+
+test('Postgres: membership, isolation, atomic imports, refresh, replies, revoke',async()=>{
+ const mod=process.env.UNDA_TEST_PGLITE||'@electric-sql/pglite'
+ const {PGlite}=await import(mod)
+ const db=new PGlite()
+ try{
+ await db.exec('CREATE TABLE auth_user(id text PRIMARY KEY, email text, "emailVerified" boolean);')
+ await db.exec(await readFile('db/migrations/0025_accounting.sql','utf8'))
+ const user={id:'owner-1',email:'owner@example.test',emailVerified:true},other={...user,id:'other',email:'other@example.test'}
+ for(const u of [user,other])await db.query('INSERT INTO auth_user VALUES ($1,$2,true)',[u.id,u.email])
+ await db.query('BEGIN')
+ await bind(db,identity(user))
+ await bind(db,identity(user))
+ await db.query('COMMIT')
+ const company=(await db.query('SELECT id FROM ledger_companies')).rows[0].id
+ const all=await db.query('SELECT user_id FROM ledger_members')
+ assert.equal(all.rows.length,1)
+ assert.equal(all.rows[0].user_id,user.id)
+ await assert.rejects(bind(db,identity(other)),/member/)
+ const client={query:db.query.bind(db),release(){}}
+ const pool={query:client.query,connect:async()=>client} as unknown as Pool
+ assert.equal((await grants(pool,user)).length,1)
+ assert.equal((await grants(pool,other)).length,0)
+ assert.equal((await grants(pool,{...user,email:'new@example.test'})).length,0)
+ assert.equal((await grants(pool,{...user,emailVerified:false})).length,0)
+ await assert.rejects(action(pool,other,{op:'view',company}),/access/)
+ const day=new Date(Date.now()+14400000).toISOString().slice(0,10)
+ const snapshot={account:'abc',sealed:'opaque-marker',tail:'0000',available:23400,from:day,to:day,rows:[{ref:'1',fp:'abc',memo:'vendor',partner:'vendor',amount:-45,authorized:true,bank:'TBC' as const,kind:30,day,other:'',foreign:false}]}
+ const inp={company,op:'connect',bank:'TBC',iban:'test',id:'fixture',secret:'fixture'}
+ const capture=async()=>snapshot
+ assert.deepEqual((await action(pool,user,{op:'view',company})).view?.accounts,[])
+ await action(pool,user,{op:'accounting',company})
+ assert.equal((await grants(pool,user))[0]?.last,'accounting')
+ const first=(await action(pool,user,inp,capture)).view!
+ assert.equal(first.entries.length,1)
+ assert.ok(!JSON.stringify(first).includes('opaque-marker'))
+ const c=first.cases[0]!
+ const msg={op:'reply',company,key:c.key,last:'',fp:c.fp,answer:'ოფისის ქირა',remember:true}
+ const second=(await action(pool,user,msg)).view!
+ assert.equal(second.entries[0]?.category,'expense')
+ await assert.rejects(action(pool,user,msg),/changed/)
+ const reset=async()=>{await db.exec("UPDATE ledger_connections SET retry_at=null")}
+ await reset()
+ const duplicate=await action(pool,user,{bank:'TBC',op:'sync',company},capture)
+ assert.equal(duplicate.view?.entries.length,1)
+ assert.equal(duplicate.view?.cases[0]?.history.length,1)
+ await reset()
+ await assert.rejects(action(pool,user,inp,async()=>({...snapshot,account:'new'})),/different/)
+ await assert.rejects(action(pool,user,inp,async()=>({...snapshot,rows:[...snapshot.rows,...snapshot.rows]})))
+ const fail=await action(pool,user,{bank:'TBC',op:'sync',company},async()=>({error:'rate',retry:75}))
+ assert.equal(fail.view?.entries.length,1)
+ assert.equal(fail.view?.accounts[0]?.available,23400)
+ assert.equal(fail.failure,'rate')
+ const gone=await action(pool,user,{op:'disconnect',company,bank:'TBC',confirm:true})
+ assert.equal(gone.view?.accounts[0]?.connected,false)
+ assert.equal((await db.query('SELECT sealed FROM ledger_connections')).rows[0].sealed,null)
+ await db.exec('UPDATE ledger_members SET enabled=false')
+ await assert.rejects(action(pool,user,{op:'view',company}),/access/)
+ }finally{await db.close()}
+})

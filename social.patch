@@ -1,0 +1,78 @@
+diff --git a/scripts/auth/accounts.conf b/scripts/auth/accounts.conf
+index dea5862..42944bf 100644
+--- a/scripts/auth/accounts.conf
++++ b/scripts/auth/accounts.conf
+@@ -62,2 +62,32 @@ server {
+     }
++    # UNDA accounting shares verified login. Membership is checked on every read and write.
++    location ~ ^/accounting(?:/action)?/?$ {
++        limit_req zone=unda_general burst=12 nodelay;
++        client_max_body_size 16k;
++        client_body_buffer_size 32k;
++        proxy_set_header Host app.unda.pro;
++        proxy_set_header X-Forwarded-Host app.unda.pro;
++        proxy_set_header X-Forwarded-Proto https;
++        proxy_set_header X-Forwarded-For $remote_addr;
++        proxy_set_header X-Real-IP $remote_addr;
++        proxy_set_header Forwarded "";
++        proxy_set_header Connection "";
++        proxy_http_version 1.1;
++        proxy_pass http://127.0.0.1:3000;
++        proxy_redirect off;
++        proxy_buffer_size 16k;
++        proxy_buffers 8 16k;
++        proxy_cache off;
++        proxy_buffering off;
++        proxy_next_upstream off;
++        proxy_read_timeout 135s;
++        proxy_hide_header Cache-Control;
++        add_header Cache-Control "no-store, private" always;
++        add_header Strict-Transport-Security max-age=86400 always;
++        add_header X-Content-Type-Options nosniff always;
++        add_header X-Frame-Options DENY always;
++        add_header Referrer-Policy no-referrer always;
++        add_header Content-Security-Policy "frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'" always;
++        add_header X-Robots-Tag "noindex, nofollow" always;
++    }
+     location / { return 404; }
+diff --git a/src/app/cabinet/frame.tsx b/src/app/cabinet/frame.tsx
+index 41878b4..f8cd40c 100644
+--- a/src/app/cabinet/frame.tsx
++++ b/src/app/cabinet/frame.tsx
+@@ -1 +1,4 @@
++import {currentSession} from "../_server/auth"
++import {optionalAccess} from "../../lib/accounting/store"
++import {Switcher} from "../accounting/switcher"
+ import Link from "next/link"
+@@ -13,3 +16,5 @@ export async function Frame({name,tab,children,choice="",paid,owner}:Props){
+   const active=paid??(owner?await subscribed(getDatabasePool(),owner):false)
+-  const header=name?<><Link href="/account" className="cab-profile">{name}</Link><SignOutButton/></>:
++  const session=name?await currentSession():null
++  const first=session?(await optionalAccess(getDatabasePool(),session.user))[0]:undefined
++  const header=name?<>{first&&<Switcher company={first.company} active="social"/>}<Link href="/account" className="cab-profile">{name}</Link><SignOutButton/></>:
+     <><Link href="/login?next=%2Fresearch">შესვლა</Link><Link href="/register?next=%2Fresearch">რეგისტრაცია</Link></>
+diff --git a/src/app/cabinet/palette.css b/src/app/cabinet/palette.css
+index fc7f83a..ee3a20b 100644
+--- a/src/app/cabinet/palette.css
++++ b/src/app/cabinet/palette.css
+@@ -61 +61,6 @@
+ @media(max-width:365px){.cab[data-theme]{padding-inline:12px}.cab .cab-top{column-gap:6px}}
++.cab .unda-switch{display:flex;background:var(--tint);padding:4px;border-radius:12px;gap:3px;border:1px solid var(--line);align-items:center}
++.cab .unda-switch a{padding:5px 13px;border:0;border-radius:9px;color:var(--muted);text-decoration:none;font-weight:550;font-size:14px}
++.cab .unda-switch a[aria-current=page]{background:var(--paper);box-shadow:0 1px 4px #0002;color:var(--ink)}
++.cab .unda-switch a:hover{color:var(--green)}
++@media(max-width:860px){.cab .cab-top:has(.unda-switch){padding-block:14px;gap:10px}.cab .unda-switch{order:10;width:100%}.cab .unda-switch a{flex:1;text-align:center}}
+diff --git a/src/app/page.tsx b/src/app/page.tsx
+index 5c42286..eb00e3b 100644
+--- a/src/app/page.tsx
++++ b/src/app/page.tsx
+@@ -1 +1,2 @@
++import {optionalAccess} from "../lib/accounting/store"
+ import { testingPayments,verified } from "./_server/sandbox"
+@@ -11,3 +12,5 @@ import { ACTIVE_BRAND_COOKIE } from "./_server/active-brand"
+ export default async function Home() {
+-  if (testingPayments()) { await verified("/"); redirect("/cabinet") }
++  if (testingPayments()) { const user=await verified("/")
++    const [grant]=await optionalAccess(getDatabasePool(),user)
++    redirect(grant?.last==="accounting"?"/accounting":"/cabinet") }
+   const session = await requireSession()
