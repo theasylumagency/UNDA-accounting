@@ -27,20 +27,32 @@ const errors:Record<string,string>={
  account:'ამონაწერის ანგარიში ან ვალუტა არ ემთხვევა.',locked:'შენახული გასაღები ვერ გაიხსნა. დაუკავშირდი ადმინისტრატორს.'
 }
 const summaryIssue:Record<string,[string,string]>={
- account:['11','ბანკის შეჯამებაში ანგარიშის ნომერი მითითებულ IBAN-ს არ ემთხვევა. გადაამოწმე არჩეული ლარის ანგარიში ბანკთან.'],
+ account:['11','შეჯამებაში სხვა სრული IBAN აღმოჩნდა. სთხოვე ბანკს, გადაამოწმოს, რომელი ანგარიში ბრუნდება ველში GlobalSummary.AccountNumber.'],
  missing:['12','ბანკის შეჯამებაში ანგარიშის ნომერი ან ვალუტა არ ჩანს.'],
  currency:['13','ბანკის შეჯამებაში ვალუტა ლარს არ ემთხვევა.'],
  period:['14','ბანკის შეჯამების პერიოდი ვერ დავადასტურე.'],
  totals:['15','ბანკის შეჯამება და ოპერაციების ჯამი ერთმანეთს არ დაემთხვა.'],
  daily:['16','დღიური თანხები ან ჩანაწერების რაოდენობა ვერ დავადასტურე.'],
- party:['17','ანგარიში და ჯამები ემთხვევა, თუმცა ყველა გატარების კუთვნილება ვერ დადასტურდა.']
+ party:['17','ანგარიში და ჯამები ემთხვევა, თუმცა ყველა გატარების კუთვნილება ვერ დადასტურდა.'],
+ checksum:['18','შეჯამებაში მითითებული IBAN-ის საკონტროლო ციფრები არასწორია.'],
+ domestic:['19','შეჯამებაში ანგარიშის 16-ციფრიანი ნომერი არჩეულ ანგარიშს არ ემთხვევა.'],
+ masked:['20','შეჯამებაში ანგარიშის ნომერი ნაწილობრივ დაფარულია.'],
+ numeric:['21','შეჯამებაში რიცხვითი კოდია. მისი კავშირი არჩეულ IBAN-თან ვერ დავადასტურე.'],
+ shape:['22','ბანკის შეჯამებაში ანგარიშის ნომრის ფორმატი ვერ ამოვიცანი.'],
+ short:['23','შეჯამებაში ნომერი შემოკლებულია. ანგარიშის დასადასტურებლად სრული ნომერია საჭირო.'],
+ decorated:['24','შეჯამებაში IBAN-ს დამატებითი აღნიშვნა ახლავს. მისი მნიშვნელობა გადასამოწმებელია.'],
+ posting:['25','შეჯამებაში მითითებული IBAN ემთხვევა ერთ-ერთი გატარების განსხვავებულ ნომერს. სთხოვე ბანკს, გადაამოწმოს GlobalSummary.AccountNumber.']
 }
+const checks:Record<string,string>={C:'ვალუტა',P:'პერიოდი',T:'ჯამები',D:'დღიური მონაცემები'}
 function fail(code:string){
  if(Object.hasOwn(errors,code))return errors[code]!
- const match=/^bog_(account|missing|currency|period|totals|daily|party)_([PIROXCNM])$/.exec(code)
- if(match){
+ const match=/^bog_([a-z]+)_([PIROXCNM])(?:_([CPTD]{1,4}))?$/.exec(code)
+ if(match&&Object.hasOwn(summaryIssue,match[1]!)){
   const [id,detail]=summaryIssue[match[1]!]!
-  return detail+' ოპერაციები არ ჩატვირთულა. (BG-'+id+'-'+match[2]+')'
+  const extra=match[3]??''
+  const other=extra?' ასევე ვერ დადასტურდა '+[...extra].map(c=>checks[c]).join(', ')+'.':''
+  const label='BG-'+id+'-'+match[2]+(extra?'-'+extra:'')
+  return detail+other+' ოპერაციები არ ჩატვირთულა. ('+label+')'
  }
  const parts=/^(auth|statement|summary|balance)_(http[0-9]{3}|rate|network|json|limit|provider)$/.exec(code)
  if(!parts)return 'მოთხოვნა ვერ შესრულდა. წინა მონაცემები გადაამოწმე.'

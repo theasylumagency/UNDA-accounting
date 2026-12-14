@@ -235,6 +235,51 @@ test('BOG: reconcile exact debit and credit parties against one independent summ
  assert.ok(!JSON.stringify(snap).includes(x.partner)&&!JSON.stringify(snap).includes(x.mine))
  assert.equal(snap.available,17)
 })
+test('BOG: the complete 16 digit BOG identifier is sufficient only in a reconciled GEL summary',async()=>{
+ const x=bogReconciliation(),digits=x.mine.slice(6)
+ const baseline=await x.read()
+ for(const value of [digits,'BG'+digits,'bg '+digits+' / GEL',digits+' (GEL)',x.mine+'_GEL','981:'+x.mine,x.mine+'-981']){
+  x.requests.length=0
+  x.globalSummary.accountNumber=value
+  const result=await x.read()
+  assert.equal(result.account,baseline.account)
+  assert.deepEqual(result.rows,baseline.rows)
+  assert.equal(x.requests.length,5)
+  assert.ok(x.requests.slice(1).every(url=>url.includes('/'+x.mine+'/GEL')))
+  assert.ok(!JSON.stringify(result).includes(digits))
+ }
+})
+test('BOG: other, malformed, abbreviated or masked summary numbers stop before a balance read',async()=>{
+ const x=bogReconciliation(),digits=x.mine.slice(6)
+ const cases:[unknown,string][]=[
+   [x.third,'account'],[x.partner,'posting'],[x.third.slice(4),'domestic'],[x.third.slice(6),'domestic'],
+   ['9'+digits.slice(1),'domestic'],['GE00'+x.mine.slice(4),'checksum'],['TB'+digits,'shape'],
+   [digits.slice(1),'short'],[digits.slice(-4),'short'],['1234567','numeric'],[digits+'0','numeric'],
+   ['GE**BG••••1234','masked'],['other-'+x.mine,'decorated'],[x.mine+'/USD','decorated'],
+   [x.mine+':'+x.third,'decorated'],['private text','shape'],[[x.mine],'shape'],[1,'numeric'],
+   [9007199254740992,'numeric'],[null,'missing']
+ ]
+ for(const [value,reason] of cases){
+  Object.assign(x.globalSummary,{accountNumber:value})
+  await assert.rejects(x.read(),{message:'bog_'+reason+'_P',retry:65})
+ }
+ assert.equal(x.requests.some(u=>u.includes('/accounts/')),false)
+})
+test('BOG: local summary matching never relaxes direction, currency, dates, totals or daily checks',async()=>{
+ const x=bogReconciliation()
+ x.globalSummary.accountNumber=x.mine.slice(6)
+ x.records[0]!.senderDetails={accountNumber:x.third}
+ await assert.rejects(x.read(),{message:'bog_party_M'})
+ x.globalSummary.currency='USD'
+ x.globalSummary.periodEndDate='2026-11-30'
+ x.globalSummary.creditSum=99
+ x.dailySummaries[1]!.entryCount=3
+ await assert.rejects(x.read(),{message:'bog_currency_M_PTD'})
+ x.globalSummary.accountNumber=x.third.slice(6)
+ await assert.rejects(x.read(),{message:'bog_domestic_M_CPTD'})
+ assert.equal(x.requests.some(u=>u.includes('/accounts/')),false)
+ assert.equal(x.requests.filter(u=>u.includes('/summary/')).length,3)
+})
 test('BOG: account, period, currency, daily amounts, count and completeness must all be verified',async()=>{
  const cases:[string,(x:ReturnType<typeof bogReconciliation>)=>void][]=[
   ['account',x=>{x.globalSummary.accountNumber=x.third}],

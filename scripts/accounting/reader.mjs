@@ -20,6 +20,7 @@ const isIbanShape=v=>/^GE\d{2}[A-Z]{2}\d{16}$/.test(v)
 const validGe=v=>isIbanShape(v)&&BigInt((v.slice(4)+v.slice(0,4)).replace(/[A-Z]/g,c=>String(c.charCodeAt(0)-55)))%97n===1n
 const isGel=v=>['GEL','981'].includes(plain(v))
 function checkBogEntry(row,iban){
+ if(row.entryaccountnumber!=null&&typeof row.entryaccountnumber!=='string')throw new Refusal('statement_shape')
  const raw=plain(row.entryaccountnumber)
  requireThat(raw,'statement_missing')
  const full=geAccount(raw)
@@ -93,31 +94,65 @@ async function readResponse(fetcher,url,authorization,body){
   for await(const block of res.body){n+=block.length;requireThat(n<=8e6,'limit');chunks.push(block)}
   // Large entry IDs must not be silently rounded by JSON.parse.
   return JSON.parse(Buffer.concat(chunks).toString('utf8'),(key,value,ctx)=>
-    typeof value==='number'&&(!Number.isSafeInteger(value)||/amount|balance|debitsum|creditsum/i.test(key))&&ctx?.source?ctx.source:value)
+    typeof value==='number'&&!/^(entry)?accountnumber$/i.test(key)&&
+    (!Number.isSafeInteger(value)||/amount|balance|debitsum|creditsum/i.test(key))&&ctx?.source?ctx.source:value)
 }
 // EntryAccountNumber is a posting field. Never choose the account from that
 // field or make another request for an identifier returned by the bank.
 // Only an exact, directional match of BOTH parties is eligible for reconciliation.
 function relation(row,iban,posted,debit){
-  const own=geAccount(lower(debit?row.senderdetails:row.beneficiarydetails).accountnumber)
-  const peer=geAccount(lower(debit?row.beneficiarydetails:row.senderdetails).accountnumber)
+  const party=details=>{
+    const value=lower(details).accountnumber
+    return typeof value==='string'?geAccount(value):''
+  }
+  const own=party(debit?row.senderdetails:row.beneficiarydetails)
+  const peer=party(debit?row.beneficiarydetails:row.senderdetails)
   if(!validGe(posted))return 'I'
   if(peer===iban)return 'R'
   if(own===iban)return peer===posted?'P':'O'
   if(validGe(own))return 'X'
   return peer===posted?'C':'N'
 }
-function reconcileBog(payload,iban,from,to,rows,kinds){
+// Only the summary of a BOG request may use the complete domestic identifier.
+// Never infer an account from a suffix, a masked value or an opaque bank ID.
+// A supplied bank code or GE checksum must never be discarded.
+function summaryAccount(value,iban,postings){
+  if(value==null||value==='')return 'missing'
+  if(typeof value==='number')return 'numeric'
+  if(typeof value!=='string')return 'shape'
+  const raw=plain(value)
+  if(!raw)return 'missing'
+  if(/[*•…]/u.test(raw))return 'masked'
+  const number=raw.replace(/^(?:GEL[.:/_-]?|981[.:/_-])/,'')
+    .replace(/(?:[.:/_-]?GEL|[.:/_-]981|\((?:GEL|981)\))$/,'')
+  const full=number.replace(/^IBAN:?/,'').replace(/[-‐‑–—]/gu,'')
+  if(isIbanShape(full)){
+    if(full===iban)return ''
+    if(!validGe(full))return 'checksum'
+    return postings.has(full)?'posting':'account'
+  }
+  if(/^(?:BG)?\d{16}$/.test(number)){
+    if(iban.slice(4,6)==='BG'&&(number===iban.slice(4)||number===iban.slice(6)))return ''
+    return 'domestic'
+  }
+  if(/^(?:BG)?\d{1,15}$/.test(number)&&number.replace(/^BG/,'').padStart(16,'0')===iban.slice(6))return 'short'
+  if(/^(?:BG)?\d+$/.test(number))return 'numeric'
+  if(number.includes(iban))return 'decorated'
+  return 'shape'
+}
+function reconcileBog(payload,iban,from,to,rows,kinds,postings){
   const summary=lower(payload)
   const global=lower(summary.globalsummary)
-  // Categorical diagnostics only. No account numbers, dates, amounts or names.
+  // Finish independent checks in one pass. Report only fixed categories,
+  // never values, account fragments, response text or the request URL.
   const hint=kinds.size===1?[...kinds][0]:'M'
-  const stop=reason=>{throw new Refusal('bog_'+reason+'_'+hint)}
-  if(!global.accountnumber||!global.currency)stop('missing')
-  if(geAccount(global.accountnumber)!==iban)stop('account')
-  if(!isGel(global.currency))stop('currency')
+  const failures=[]
+  const accountIssue=summaryAccount(global.accountnumber,iban,postings)
+  if(accountIssue)failures.push(accountIssue)
+  if(!global.currency&&!accountIssue)failures.push('missing')
+  else if(!['string','number'].includes(typeof global.currency)||!isGel(global.currency))failures.push('currency')
   const dayOf=x=>typeof x==='string'&&/^\d{4}-\d{2}-\d{2}(?:T| |$)/.test(x)?x.slice(0,10):''
-  if(dayOf(global.periodstartdate)!==from||dayOf(global.periodenddate)!==to)stop('period')
+  if(dayOf(global.periodstartdate)!==from||dayOf(global.periodenddate)!==to)failures.push('period')
   const atDay=new Map()
   const empty=()=>({credit:0n,debit:0n,count:0})
   const total=empty()
@@ -133,19 +168,27 @@ function reconcileBog(payload,iban,from,to,rows,kinds){
       return BigInt(tetri(r.creditsum))===sum.credit&&BigInt(tetri(r.debitsum))===sum.debit
     }catch{return false}
   }
-  if(!agrees(global,total))stop('totals')
-  if(!Array.isArray(summary.dailysummaries))stop('daily')
-  const dates=new Set()
-  for(const data of summary.dailysummaries){
-    const d=lower(data),day=dayOf(d.date)
-    if(!day||day<from||day>to||dates.has(day)||!Number.isFinite(Date.parse(day))||new Date(day).toISOString().slice(0,10)!==day)stop('daily')
-    dates.add(day)
-    const expected=atDay.get(day)??empty()
-    if(d.entrycount!==expected.count||!agrees(d,expected))stop('daily')
-    atDay.delete(day)
+  if(!agrees(global,total))failures.push('totals')
+  function dailyMatches(){
+    if(!Array.isArray(summary.dailysummaries))return false
+    const dates=new Set()
+    for(const data of summary.dailysummaries){
+      const d=lower(data),day=dayOf(d.date)
+      if(!day||day<from||day>to||dates.has(day)||!Number.isFinite(Date.parse(day))||new Date(day).toISOString().slice(0,10)!==day)return false
+      dates.add(day)
+      const expected=atDay.get(day)??empty()
+      if(d.entrycount!==expected.count||!agrees(d,expected))return false
+      atDay.delete(day)
+    }
+    return atDay.size===0
   }
-  if(atDay.size)stop('daily')
-  if(hint!=='P')stop('party')
+  if(!dailyMatches())failures.push('daily')
+  if(!failures.length&&hint!=='P')failures.push('party')
+  if(failures.length){
+    // Preserve legacy missing-response codes for a completely absent summary.
+    const extra=global.accountnumber&&failures.length>1?'_'+failures.slice(1).map(f=>f[0].toUpperCase()).join(''):''
+    throw new Refusal('bog_'+failures[0]+'_'+hint+extra)
+  }
 }
 // One bank reader process serves every web worker and tab. Never retain identifiers,
 // credentials or statement content here. Only keyed digests and expiry times.
@@ -226,7 +269,7 @@ export async function fetchAccount(req,master,fetcher=fetch,now=new Date(),pace=
       }
     }else{
       const root='/v2/statement/'+iban+'/GEL/'
-      const kinds=new Set()
+      const kinds=new Set(),postings=new Set()
       // Reserve synchronously after auth. Pagination uses a separate endpoint and
       // continues within this one reservation, even for multi-page statements.
       limit.check(key)
@@ -244,7 +287,10 @@ export async function fetchAccount(req,master,fetcher=fetch,now=new Date(),pace=
           const posted=checkBogEntry(r,iban)
           const debit=tetri(r.entryamountdebit??0),credit=tetri(r.entryamountcredit??0)
           requireThat(debit>=0&&credit>=0&&((debit>0)!==(credit>0)))
-          if(posted!==iban)kinds.add(relation(r,iban,posted,debit))
+          if(posted!==iban){
+            kinds.add(relation(r,iban,posted,debit))
+            postings.add(posted)
+          }
           const p=lower(debit?r.beneficiarydetails:r.senderdetails),other=p.accountnumber
           add(r.entryid,r.entrydate,credit-debit,true,r.entrycomment||r.documentnomination||r.documentinformation,p.name,
              other,null,(other&&/^[A-Z]{2}\d\d/.test(other)&&!other.startsWith('GE'))||
@@ -261,7 +307,7 @@ export async function fetchAccount(req,master,fetcher=fetch,now=new Date(),pace=
         await pace(275)
         limit.block(key,65)
         const summary=await get('/v2/statement/summary/'+iban+'/GEL/'+from+'/'+to)
-        reconcileBog(summary,iban,from,to,rows,kinds)
+        reconcileBog(summary,iban,from,to,rows,kinds,postings)
       }
     }
     const balance=await get(tbc?'/bab/v1/accounts/'+iban+'/balances/GEL':'/accounts/'+iban+'/GEL')

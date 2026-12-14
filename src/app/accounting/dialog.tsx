@@ -69,7 +69,7 @@ export function LinkBank({bank,run,busy,close,connection,accounts,labelFor}:{ban
    </>}
    <p>გასაღები დაშიფრულად შეინახება. ჩაიტვირთება წინა და მიმდინარე თვის ოპერაციები. გადარიცხვა გამორთულია.</p>
    <button className="ac-primary" disabled={busy||seconds>0}>{busy?'ბანკს ვუკავშირდები…':seconds>0?'ხელახლა ცდა · '+seconds+' წმ':connection?'კავშირის განახლება':'ანგარიშის დაკავშირება'}</button>
-   {until>0&&<small>{seconds>0?'მოთხოვნა ავტომატურად არ განმეორდება.':'ლოდინი დასრულდა.'}{!reuse&&' ხელახლა ცდისთვის შეიყვანე იგივე გასაღები.'}</small>}
+   {until>0&&<small>{seconds>0?'მოთხოვნა ავტომატურად არ განმეორდება.':'ლოდინი დასრულდა.'}{!reuse&&' გასაღების ველი გასუფთავდა.'}</small>}
   </form><div id="ledger-feedback" role="alert"/>
  </Modal>
 }
