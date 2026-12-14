@@ -27,9 +27,9 @@ npm run build
 
 The database test runs in an empty, in-memory PostgreSQL environment. The bank tests use invented inputs and simulated responses. They never connect to a bank. No credentials are needed to run them.
 
-## Production upgrade from v2.3
+## Production upgrade from v2.4
 
-This release upgrades commit `a578002853864b81ed566b762fbd14bfafe49aa5`. Run `sudo bash deploy.sh` only from the pinned checkout on that installation. The installer checks the current service, stages the build, runs simulated tests and keeps the old unit and reader for automatic rollback. There is no schema or master key change. The final marker is `UNDA_ACCOUNTING_V24_READY`. Reload an existing tab to use the new form.
+This release upgrades commit `cf7a49cbf8678c21b6328e13019db07f15ed7dbb`. Run `sudo bash deploy.sh` only from the pinned checkout on that installation. The installer checks the current service, stages the build, runs simulated tests and keeps the old unit and reader for automatic rollback. There is no schema or master key change. The final marker is `UNDA_ACCOUNTING_V25_READY`. Reload an existing tab to use the new form.
 
 The reader reserves each BOG GEL statement for 65 seconds, including unsuccessful initial imports. A longer provider Retry-After extends this deadline. The first-link guard is held in the isolated reader's memory, keyed by company-scoped account digest. It is shared by all tabs and resets if the reader restarts. Existing connections also keep their refresh deadline in the database. Pagination completes within a reservation. The form counts down and clears the secret. No automatic resubmission occurs.
 
@@ -45,7 +45,14 @@ BOG describes `GlobalSummary.AccountNumber` as a string and gives no format guar
 
 Reconciliation failures indicate a different full summary IBAN (BG-11), missing summary fields (BG-12), currency (BG-13), dates (BG-14), totals (BG-15), daily reconciliation (BG-16) or ambiguous parties (BG-17). Further codes identify an invalid checksum (BG-18), conflicting domestic identifier (BG-19), masked value (BG-20), numeric code (BG-21), unexpected format (BG-22), abbreviated digits (BG-23), unknown text around the requested IBAN (BG-24) or an alternative IBAN matching a differing posting (BG-25). In v2.3 BG-11 covered all summary account mismatches.
 
-The first suffix describes the differing entries. P is an exact pair, I an invalid checksum, R a reversed side, O only the selected side matches, X a different own-side account, C only the opposite side matches, N insufficient information and M multiple patterns. Only a P result can pass all checks. When multiple checks fail, the optional final suffix lists additional failures for currency (C), period (P), totals (T) or daily data (D). A missing posting account (BG-03), masked value (BG-04), local number (BG-05), unrecognized format (BG-06) or currency conflict (BG-02) stops the import. Share only the diagnostic code. No raw response data is needed.
+The first suffix describes the differing entries. P is an exact pair, I an invalid checksum, R a reversed side, O only the selected side matches, X a different own-side account, C only the opposite side matches, N insufficient information and M multiple patterns. Only a P result can pass all checks. When multiple checks fail, the optional second suffix lists additional failures for currency (C), period (P), totals (T) or daily data (D). A missing posting account (BG-03), masked value (BG-04), local number (BG-05), unrecognized format (BG-06) or currency conflict (BG-02) stops the import. Share only the diagnostic code. No raw response data is needed.
+
+Version 2.5 accepts known IBAN, GEL and Georgian lari labels around the exact requested IBAN. Extra digits, other currencies, a second account and arbitrary text remain blocked. A bare date or unzoned timestamp is local to Georgia. An explicit UTC offset is converted to Tbilisi time for the entry, daily summary and reporting period. Both period boundaries must still match. The first and last transaction dates cannot replace them.
+
+Two optional diagnostic groups describe the failed comparisons without returning bank values.
+
+- `A` describes the annotation on the left and right of the requested IBAN, separated by `X`. E means empty, G a GEL token, F a possible foreign currency, N digits, L Latin letters, K Georgian letters, S separators, U other characters and B another IBAN. Repeated identical categories collapse. Each side is limited to six categories. These labels help diagnose unexpected formatting and cannot grant a match.
+- `D` describes the start and end of the period. Each is M when matched, P or N when one day earlier or later, B or A for a larger difference, T at an activity boundary, U if absent, Z for the default date or F for invalid format. The third letter indicates whether transaction bounds match the request (R), actual entries (T) or neither (U). The fourth describes the examined daily dates (C for every date, B for both endpoints, S otherwise). For a daily reconciliation failure the examined dates may be incomplete.
 
 Subsequent Social deployments must include this module and its proxy routes. An unmodified Social-only deployment would omit them.
 

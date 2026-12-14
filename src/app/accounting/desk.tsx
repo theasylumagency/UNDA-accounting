@@ -44,15 +44,21 @@ const summaryIssue:Record<string,[string,string]>={
  posting:['25','შეჯამებაში მითითებული IBAN ემთხვევა ერთ-ერთი გატარების განსხვავებულ ნომერს. სთხოვე ბანკს, გადაამოწმოს GlobalSummary.AccountNumber.']
 }
 const checks:Record<string,string>={C:'ვალუტა',P:'პერიოდი',T:'ჯამები',D:'დღიური მონაცემები'}
+const boundaries:Record<string,string>={
+ M:'ემთხვევა',U:'აკლია',F:'ფორმატი ამოუცნობია',Z:'საწყისი მნიშვნელობაა',P:'ერთი დღით ადრეა',
+ N:'ერთი დღით გვიანაა',B:'უფრო ადრეა',A:'უფრო გვიანაა',T:'ემთხვევა ოპერაციის თარიღს'
+}
 function fail(code:string){
  if(Object.hasOwn(errors,code))return errors[code]!
- const match=/^bog_([a-z]+)_([PIROXCNM])(?:_([CPTD]{1,4}))?$/.exec(code)
+ const match=/^bog_([a-z]+)_([PIROXCNM])(?:_([CPTD]{1,4}))?(?:~(A(?:B|[EBGFNLKSU]{1,6}X[EBGFNLKSU]{1,6})))?(?:~(D[MUFZPNBAT]{2}[RTU][CBS]))?$/.exec(code)
  if(match&&Object.hasOwn(summaryIssue,match[1]!)){
   const [id,detail]=summaryIssue[match[1]!]!
-  const extra=match[3]??''
+  const extra=match[3]??'',annotation=match[4],dates=match[5]
   const other=extra?' ასევე ვერ დადასტურდა '+[...extra].map(c=>checks[c]).join(', ')+'.':''
-  const label='BG-'+id+'-'+match[2]+(extra?'-'+extra:'')
-  return detail+other+' ოპერაციები არ ჩატვირთულა. ('+label+')'
+  const period=dates?' პერიოდის დასაწყისი '+boundaries[dates[1]!] +', დასასრული '+boundaries[dates[2]!] +'.':''
+  const label=['BG',id,match[2],extra,annotation,dates].filter(Boolean).join('-')
+  const help=dates||annotation?' მხარდაჭერას გაუზიარე მხოლოდ შეცდომის კოდი.':''
+  return detail+other+period+' ოპერაციები არ ჩატვირთულა.'+help+' ('+label+')'
  }
  const parts=/^(auth|statement|summary|balance)_(http[0-9]{3}|rate|network|json|limit|provider)$/.exec(code)
  if(!parts)return 'მოთხოვნა ვერ შესრულდა. წინა მონაცემები გადაამოწმე.'

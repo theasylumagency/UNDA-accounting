@@ -255,8 +255,7 @@ test('BOG: other, malformed, abbreviated or masked summary numbers stop before a
    [x.third,'account'],[x.partner,'posting'],[x.third.slice(4),'domestic'],[x.third.slice(6),'domestic'],
    ['9'+digits.slice(1),'domestic'],['GE00'+x.mine.slice(4),'checksum'],['TB'+digits,'shape'],
    [digits.slice(1),'short'],[digits.slice(-4),'short'],['1234567','numeric'],[digits+'0','numeric'],
-   ['GE**BG••••1234','masked'],['other-'+x.mine,'decorated'],[x.mine+'/USD','decorated'],
-   [x.mine+':'+x.third,'decorated'],['private text','shape'],[[x.mine],'shape'],[1,'numeric'],
+   ['GE**BG••••1234','masked'],['private text','shape'],[[x.mine],'shape'],[1,'numeric'],
    [9007199254740992,'numeric'],[null,'missing']
  ]
  for(const [value,reason] of cases){
@@ -264,6 +263,65 @@ test('BOG: other, malformed, abbreviated or masked summary numbers stop before a
   await assert.rejects(x.read(),{message:'bog_'+reason+'_P',retry:65})
  }
  assert.equal(x.requests.some(u=>u.includes('/accounts/')),false)
+})
+test('BOG: only recognised GEL, IBAN and formatting labels may surround one complete IBAN',async()=>{
+ const x=bogReconciliation()
+ for(const value of [x.mine+' [GEL]',x.mine+' | GEL (₾)','IBAN = '+x.mine+' ; Currency: GEL',
+   'ანგარიშის ნომერი № '+x.mine+' (ლარი)','GEL ['+x.mine+']',x.mine+' / ქართული ლარი']){
+  x.globalSummary.accountNumber=value
+  const result=await x.read()
+  assert.equal(result.rows.length,2)
+  assert.equal(result.to,today)
+  assert.ok(!JSON.stringify(result).includes(x.mine))
+ }
+})
+test('BOG: annotation diagnostics are bounded categories, never an account, foreign currency, number or raw name',async()=>{
+ const x=bogReconciliation()
+ const bad:[string,string][]=[
+  ['other-'+x.mine,'ALSXE'],[x.mine+'/USD','AEXSF'],[x.mine+':'+x.third,'AEXB'],[x.mine+x.mine,'AB'],
+  [x.mine+'1','AEXN'],['99'+x.mine,'ANXE'],[x.mine+' / GEL : 992211','AEXSGSN'],
+  [x.mine+' / private','AEXSL'],['ტექსტი '+x.mine,'AKXE'],[x.mine+' | GEL [USD]','AEXSGUFU'],
+  [x.mine+' 123456789'+'private'.repeat(500),'AEXNL']
+ ]
+ for(const [value,classification] of bad){
+  x.globalSummary.accountNumber=value
+  await assert.rejects(x.read(),{message:'bog_decorated_P~'+classification,retry:65})
+ }
+ assert.ok(!x.requests.some(u=>u.includes('/accounts/')))
+})
+test('BOG: timestamps for the period, entries and daily checks use the same Georgian calendar',async()=>{
+ const x=bogReconciliation()
+ x.globalSummary.accountNumber=x.mine+' [GEL]'
+ x.globalSummary.periodStartDate='2026-10-31T20:00:00.0000000Z'
+ x.globalSummary.periodEndDate='2026-12-12T21:00:00+01:00'
+ x.records[0]!.entryDate='2026-11-04T23:00:00Z'
+ x.dailySummaries[1]!.date='2026-12-12T20:00:00+0000'
+ const snap=await x.read()
+ assert.equal(snap.from,'2026-11-01')
+ assert.equal(snap.to,today)
+ assert.deepEqual(snap.rows.map((r:Row)=>r.day),['2026-11-05',today])
+ assert.equal(x.requests.length,5)
+ x.globalSummary.periodStartDate='2026-11-01 00:00:00'
+ x.globalSummary.periodEndDate='2026-12-13T23:59:59.999999+04:00'
+ assert.equal((await x.read()).to,today)
+})
+test('BOG: a date discrepancy is never waived by good totals or a complete IBAN inside unknown text',async()=>{
+ const x=bogReconciliation()
+ const start='2026-11-01'
+ const cases:[unknown,unknown,string][]=[
+  [start,'2026-12-12','MP'],[start,'2026-12-14T00:00:00+04:00','MN'],
+  ['2026-10-31T19:59:59Z',today,'PM'],['2026-11-01T23:59:59Z',today,'NM'],
+  [null,undefined,'UU'],['0001-01-01',today,'ZM'],['2026-11-05',today,'TM'],
+  ['2026-11-01Tinvalid',today,'FM'],['2026-11-31',today,'FM'],[start,'2026-12-13T24:01:00','MF']
+ ]
+ Object.assign(x.globalSummary,{startDate:'2026-11-05',endDate:today})
+ for(const [periodStartDate,periodEndDate,code] of cases){
+  Object.assign(x.globalSummary,{periodStartDate,periodEndDate,accountNumber:x.mine+' / confidential'})
+  await assert.rejects(x.read(),{message:'bog_decorated_P_P~AEXSL~D'+code+'TS',retry:65})
+  x.globalSummary.accountNumber=x.mine
+  await assert.rejects(x.read(),{message:'bog_period_P~D'+code+'TS',retry:65})
+ }
+ assert.ok(!x.requests.some(u=>u.includes('/accounts/')))
 })
 test('BOG: local summary matching never relaxes direction, currency, dates, totals or daily checks',async()=>{
  const x=bogReconciliation()
@@ -274,9 +332,9 @@ test('BOG: local summary matching never relaxes direction, currency, dates, tota
  x.globalSummary.periodEndDate='2026-11-30'
  x.globalSummary.creditSum=99
  x.dailySummaries[1]!.entryCount=3
- await assert.rejects(x.read(),{message:'bog_currency_M_PTD'})
+ await assert.rejects(x.read(),{message:'bog_currency_M_PTD~DMBUS'})
  x.globalSummary.accountNumber=x.third.slice(6)
- await assert.rejects(x.read(),{message:'bog_domestic_M_CPTD'})
+ await assert.rejects(x.read(),{message:'bog_domestic_M_CPTD~DMBUS'})
  assert.equal(x.requests.some(u=>u.includes('/accounts/')),false)
  assert.equal(x.requests.filter(u=>u.includes('/summary/')).length,3)
 })
@@ -294,7 +352,7 @@ test('BOG: account, period, currency, daily amounts, count and completeness must
  for(const [reason,mutate] of cases){
   const x=bogReconciliation()
   mutate(x)
-  await assert.rejects(x.read(),{message:'bog_'+reason+'_P'})
+  await assert.rejects(x.read(),{message:'bog_'+reason+'_P'+(reason==='period'?'~DNMUS':'')})
   assert.equal(x.requests.some(u=>u.includes('/accounts/')),false)
  }
 })

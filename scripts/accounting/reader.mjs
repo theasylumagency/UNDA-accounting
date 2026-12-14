@@ -113,6 +113,36 @@ function relation(row,iban,posted,debit){
   if(validGe(own))return 'X'
   return peer===posted?'C':'N'
 }
+// Whitelist labels around one complete IBAN. Neither substring presence nor
+// a matching sum authorizes an unknown label or a second identifier.
+function labelledIban(raw,iban){
+  if(raw.length>128)return false
+  const [left,right,...more]=raw.split(iban)
+  if(right===undefined||more.length)return false
+  const labels=part=>part.toLowerCase().replace(/[\s:;.,/=|_()[\]{}№#‐‑–—-]+/gu,'')
+  const currency=/^(?:(?:ვალუტა|currency)?(?:ქართულილარი|ლარი|₾|gel){1,2})?$/u
+  return currency.test(labels(left).replace(/^(?:iban|ანგარიშისნომერი|ანგარიში)/u,''))&&currency.test(labels(right))
+}
+// Diagnostic alphabet only. No characters copied from the input, including
+// account fragments, bank-specific free text, names, numeric codes or dates.
+function annotationCode(value,iban){
+  const parts=plain(value).split(iban)
+  if(parts.length!==2)return 'AB'
+  function kind(part){
+    if(!part)return 'E'
+    if(/GE\d{2}[A-Z]{2}\d{16}/.test(part))return 'B'
+    const tokens=part.slice(0,100).toLowerCase().match(/gel|ლარი|₾|usd|eur|gbp|rub|try|[a-z]+|[ა-ჰ]+|\d+|[.:;/|=,_-]+|./gu)??[]
+    let result=''
+    for(const token of tokens){
+      const code=/^(gel|ლარი|₾)$/.test(token)?'G':/^(usd|eur|gbp|rub|try)$/.test(token)?'F':
+        /^\d/.test(token)?'N':/^[a-z]/.test(token)?'L':/^[ა-ჰ]/.test(token)?'K':/^[.:;/|=,_-]/.test(token)?'S':'U'
+      if(!result.endsWith(code))result+=code
+      if(result.length>=6)break
+    }
+    return result||'U'
+  }
+  return 'A'+kind(parts[0])+'X'+kind(parts[1])
+}
 // Only the summary of a BOG request may use the complete domestic identifier.
 // Never infer an account from a suffix, a masked value or an opaque bank ID.
 // A supplied bank code or GE checksum must never be discarded.
@@ -137,8 +167,42 @@ function summaryAccount(value,iban,postings){
   }
   if(/^(?:BG)?\d{1,15}$/.test(number)&&number.replace(/^BG/,'').padStart(16,'0')===iban.slice(6))return 'short'
   if(/^(?:BG)?\d+$/.test(number))return 'numeric'
+  if(labelledIban(raw,iban))return ''
   if(number.includes(iban))return 'decorated'
   return 'shape'
+}
+// The requested interval is made of Tbilisi civil days. A bare date (or time
+// without offset) already refers to local time. Explicit offsets describe instants.
+function bogDay(value){
+  if(typeof value!=='string'||value.length>64)return ''
+  const match=/^(\d{4}-\d{2}-\d{2})(?:[T ](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,9})?)?(Z|[+-](?:[01]\d|2[0-3]):?\d{2})?)?$/.exec(value.trim())
+  if(!match)return ''
+  const [,day,offset]=match
+  const calendar=Date.parse(day)
+  if(!Number.isFinite(calendar)||new Date(calendar).toISOString().slice(0,10)!==day)return ''
+  if(!offset)return day
+  const instant=Date.parse(match[0].replace(' ','T'))
+  return Number.isFinite(instant)?new Date(instant+4*3600000).toISOString().slice(0,10):''
+}
+function periodCode(global,from,to,active,days){
+  const sorted=[...active].sort(),first=sorted[0],last=sorted.at(-1)
+  const boundary=(value,wanted,edge)=>{
+    if(value==null||value==='')return 'U'
+    const day=bogDay(value)
+    if(!day)return 'F'
+    if(day===wanted)return 'M'
+    if(day==='0001-01-01')return 'Z'
+    const delta=(Date.parse(day)-Date.parse(wanted))/86400000
+    if(delta===-1)return 'P'
+    if(delta===1)return 'N'
+    if(day===edge)return 'T'
+    return delta<0?'B':'A'
+  }
+  const start=bogDay(global.startdate),end=bogDay(global.enddate)
+  const transactions=start===from&&end===to?'R':start===first&&end===last?'T':'U'
+  const span=(Date.parse(to)-Date.parse(from))/86400000+1
+  const coverage=days.size===span?'C':days.has(from)&&days.has(to)?'B':'S'
+  return 'D'+boundary(global.periodstartdate,from,first)+boundary(global.periodenddate,to,last)+transactions+coverage
 }
 function reconcileBog(payload,iban,from,to,rows,kinds,postings){
   const summary=lower(payload)
@@ -151,8 +215,7 @@ function reconcileBog(payload,iban,from,to,rows,kinds,postings){
   if(accountIssue)failures.push(accountIssue)
   if(!global.currency&&!accountIssue)failures.push('missing')
   else if(!['string','number'].includes(typeof global.currency)||!isGel(global.currency))failures.push('currency')
-  const dayOf=x=>typeof x==='string'&&/^\d{4}-\d{2}-\d{2}(?:T| |$)/.test(x)?x.slice(0,10):''
-  if(dayOf(global.periodstartdate)!==from||dayOf(global.periodenddate)!==to)failures.push('period')
+  if(bogDay(global.periodstartdate)!==from||bogDay(global.periodenddate)!==to)failures.push('period')
   const atDay=new Map()
   const empty=()=>({credit:0n,debit:0n,count:0})
   const total=empty()
@@ -169,12 +232,12 @@ function reconcileBog(payload,iban,from,to,rows,kinds,postings){
     }catch{return false}
   }
   if(!agrees(global,total))failures.push('totals')
+  const dates=new Set(),active=new Set(atDay.keys())
   function dailyMatches(){
     if(!Array.isArray(summary.dailysummaries))return false
-    const dates=new Set()
     for(const data of summary.dailysummaries){
-      const d=lower(data),day=dayOf(d.date)
-      if(!day||day<from||day>to||dates.has(day)||!Number.isFinite(Date.parse(day))||new Date(day).toISOString().slice(0,10)!==day)return false
+      const d=lower(data),day=bogDay(d.date)
+      if(!day||day<from||day>to||dates.has(day))return false
       dates.add(day)
       const expected=atDay.get(day)??empty()
       if(d.entrycount!==expected.count||!agrees(d,expected))return false
@@ -187,7 +250,9 @@ function reconcileBog(payload,iban,from,to,rows,kinds,postings){
   if(failures.length){
     // Preserve legacy missing-response codes for a completely absent summary.
     const extra=global.accountnumber&&failures.length>1?'_'+failures.slice(1).map(f=>f[0].toUpperCase()).join(''):''
-    throw new Refusal('bog_'+failures[0]+'_'+hint+extra)
+    const accountHint=accountIssue==='decorated'?'~'+annotationCode(global.accountnumber,iban):''
+    const dateHint=failures.includes('period')&&global.accountnumber?'~'+periodCode(global,from,to,active,dates):''
+    throw new Refusal('bog_'+failures[0]+'_'+hint+extra+accountHint+dateHint)
   }
 }
 // One bank reader process serves every web worker and tab. Never retain identifiers,
@@ -292,7 +357,7 @@ export async function fetchAccount(req,master,fetcher=fetch,now=new Date(),pace=
             postings.add(posted)
           }
           const p=lower(debit?r.beneficiarydetails:r.senderdetails),other=p.accountnumber
-          add(r.entryid,r.entrydate,credit-debit,true,r.entrycomment||r.documentnomination||r.documentinformation,p.name,
+          add(r.entryid,bogDay(r.entrydate),credit-debit,true,r.entrycomment||r.documentnomination||r.documentinformation,p.name,
              other,null,(other&&/^[A-Z]{2}\d\d/.test(other)&&!other.startsWith('GE'))||
              [r.documentsourcecurrency,r.documentdestinationcurrency].some(c=>c&&c!=='GEL'))
         }
