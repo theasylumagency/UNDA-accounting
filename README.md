@@ -27,22 +27,24 @@ npm run build
 
 The database test runs in an empty, in-memory PostgreSQL environment. The bank tests use invented inputs and simulated responses. They never connect to a bank. No credentials are needed to run them.
 
-## Production upgrade from the owner-only pilot
+## Production upgrade from v2
 
-This upgrade targets the existing systemd and Nginx installation, including its verified pilot owner binding. It is not a generic installer for an empty machine. Check out and verify a specific reviewed release commit on the server before running `sudo bash deploy.sh`. The script checks the previous release, builds a separate tree with the pinned dependencies, prepares an encrypted key, tests the isolated reader without using real credentials, backs up the database, runs additive migrations, and links the previously verified owner by identity digest. It starts with no bank connections, imported entries or user answers. The owner sets the company name in the Banks tab.
+This checkout upgrades the combined app from commit `d01bf1e95ef31c4aee5290452426a7fd0c000c75`. Only run `sudo bash deploy.sh` from a clean, pinned checkout. The previous release must already be serving the app. The installer validates existing services, prepares a separate build, tests simulated bank data, checks the database backup and performs a short cutover. Migration 0026 assigns each existing account its own identifier without changing its encrypted credentials, transaction references, or notes. A failed cutover attempts automatic rollback. The old single-account schema cannot represent multiple accounts at one bank. The migration reversal deliberately fails if there are already multiple accounts. Do not use the previous installer after the upgrade.
 
-After the switch it checks that login and registration respond, anonymous visits are redirected and anonymous data requests are rejected. A successful upgrade ends with `UNDA_ACCOUNTING_V2_READY`. Verify with the enrolled user and a second user. Only the first should see the switcher and be able to enter Accounting. Add a bank with a business API client limited to reading statements and balances. Never paste an API key into a terminal command, chat, ticket, or a source file.
+A successful upgrade ends with `UNDA_ACCOUNTING_V21_READY`. Reload any older tabs before using the account picker. No credentials are needed during deployment. Keep all access keys and statement data outside this repository.
 
-On a failed cutover the script restores the prior app configuration. From the same pinned checkout, `sudo bash deploy.sh rollback` switches back after a successful cutover. The private previous pilot and its previous encrypted credential are retained in the root-only checkpoint solely for rollback. No account is automatically reconnected. Additive database tables and the new master credential are not destroyed on rollback. Manage encrypted backups and retention separately. Never restore a live database over newer transactions as part of a code rollback.
+### Bank of Georgia
 
-Once the owner has verified the live replacement, `sudo bash deploy.sh retire-pilot` in the same pinned checkout permanently removes the superseded pilot files and old key from this checkpoint. This disables pilot rollback. The command leaves the current service, current key, database backups, separately downloaded files, and bank-side authorization unchanged.
+The APISecretKey client uses the assigned employee's bank-side API rights. Check statement and balance permissions on each selected GEL account. Transfer or signature rights are unnecessary. After the first successful link the owner may explicitly select that same client for another IBAN. Each link is stored separately. A credential change, removal or rotation in UNDA acts on the selected link. Revoking a shared client at the bank can affect every related link.
+
+Imports compare complete normalized IBANs. GEL annotations are accepted only next to a full matching IBAN. A different IBAN (BG-01), a currency conflict (BG-02), a missing number (BG-03), masking (BG-04), local-only numbers (BG-05) and unknown shapes (BG-06) stop the import. Share only the diagnostic code when reporting a failure. The broker does not forward raw response bodies.
 
 Subsequent Social deployments must include this module and its proxy routes. An unmodified Social-only deployment would omit them.
 
 ## Operational boundaries
 
-- One GEL account per bank per company. The initial sync covers the previous full calendar month through today in Tbilisi. Opening the page refreshes eligible connections older than 90 seconds. There is also a manual refresh. No background polling while the app is closed.
-- Reconnecting the same IBAN rotates the credential only after a complete successful read. Disconnecting removes the current credential and balance and keeps historical entries. Revocation at the bank is independent.
+- Multiple GEL accounts per bank per company are supported. The initial sync covers the previous full calendar month through today in Tbilisi. Opening the page refreshes eligible connections older than 90 seconds. There is also a manual refresh. No background polling while the app is closed.
+- Use the existing account card to rotate its credential only after a complete successful read. Disconnecting removes the current credential and balance and keeps historical entries. Revocation at the bank is independent.
 - No transfer routes or automatic signing. TBC requests only `bab_accounts`. Use a read-only BOG client. Incomplete pages, duplicate IDs and bank failures do not replace an earlier snapshot.
 - Matching uses bank references and hashed reciprocal accounts, amounts, dates and direction. Ambiguous transfers need review. Categories and issue responses use deterministic Georgian rules, explicit user decisions and optional counterparty rules. They are not evidence of a tax filing. Payroll and reverse VAT are planning tools. There is no RS.ge submission, payment or declaration lookup.
 - Voice uses browser speech recognition when available. After consent, the browser may send audio to its speech provider. The transcript is editable before submission. The app does not send raw audio to the ledger.

@@ -12,6 +12,7 @@ test('Postgres: membership, isolation, atomic imports, refresh, replies, revoke'
  try{
  await db.exec('CREATE TABLE auth_user(id text PRIMARY KEY, email text, "emailVerified" boolean);')
  await db.exec(await readFile('db/migrations/0025_accounting.sql','utf8'))
+ await db.exec(await readFile('db/migrations/0026_ledger_accounts.sql','utf8'))
  const user={id:'owner-1',email:'owner@example.test',emailVerified:true},other={...user,id:'other',email:'other@example.test'}
  for(const u of [user,other])await db.query('INSERT INTO auth_user VALUES ($1,$2,true)',[u.id,u.email])
  await db.query('BEGIN')
@@ -31,7 +32,7 @@ test('Postgres: membership, isolation, atomic imports, refresh, replies, revoke'
  assert.equal((await grants(pool,{...user,emailVerified:false})).length,0)
  await assert.rejects(action(pool,other,{op:'view',company}),/access/)
  const day=new Date(Date.now()+14400000).toISOString().slice(0,10)
- const snapshot={account:'abc',sealed:'opaque-marker',tail:'0000',available:23400,from:day,to:day,rows:[{ref:'1',fp:'abc',memo:'vendor',partner:'vendor',amount:-45,authorized:true,bank:'TBC' as const,kind:30,day,other:'',foreign:false}]}
+ const snapshot={account:'abc',sealed:'opaque-marker',tail:'0000',available:23400,from:day,to:day,rows:[{connection:'unused',ref:'1',fp:'abc',memo:'vendor',partner:'vendor',amount:-45,authorized:true,bank:'TBC' as const,kind:30,day,other:'',foreign:false}]}
  const inp={company,op:'connect',bank:'TBC',iban:'test',id:'fixture',secret:'fixture'}
  const capture=async()=>snapshot
  assert.deepEqual((await action(pool,user,{op:'view',company})).view?.accounts,[])
@@ -40,6 +41,7 @@ test('Postgres: membership, isolation, atomic imports, refresh, replies, revoke'
  const first=(await action(pool,user,inp,capture)).view!
  assert.equal(first.entries.length,1)
  assert.ok(!JSON.stringify(first).includes('opaque-marker'))
+ const connection=first.accounts[0]!.connection
  const c=first.cases[0]!
  const msg={op:'reply',company,key:c.key,last:'',fp:c.fp,answer:'ოფისის ქირა',remember:true}
  const second=(await action(pool,user,msg)).view!
@@ -47,20 +49,60 @@ test('Postgres: membership, isolation, atomic imports, refresh, replies, revoke'
  await assert.rejects(action(pool,user,msg),/changed/)
  const reset=async()=>{await db.exec("UPDATE ledger_connections SET retry_at=null")}
  await reset()
- const duplicate=await action(pool,user,{bank:'TBC',op:'sync',company},capture)
+ const duplicate=await action(pool,user,{bank:'TBC',op:'sync',company,connection},capture)
  assert.equal(duplicate.view?.entries.length,1)
  assert.equal(duplicate.view?.cases[0]?.history.length,1)
  await reset()
- await assert.rejects(action(pool,user,inp,async()=>({...snapshot,account:'new'})),/different/)
- await assert.rejects(action(pool,user,inp,async()=>({...snapshot,rows:[...snapshot.rows,...snapshot.rows]})))
- const fail=await action(pool,user,{bank:'TBC',op:'sync',company},async()=>({error:'rate',retry:75}))
+ await assert.rejects(action(pool,user,{...inp,connection},async()=>({...snapshot,account:'new'})),/different/)
+ await assert.rejects(action(pool,user,{...inp,connection},async()=>({...snapshot,rows:[...snapshot.rows,...snapshot.rows]})))
+ const fail=await action(pool,user,{bank:'TBC',op:'sync',company,connection},async()=>({error:'rate',retry:75}))
  assert.equal(fail.view?.entries.length,1)
  assert.equal(fail.view?.accounts[0]?.available,23400)
  assert.equal(fail.failure,'rate')
- const gone=await action(pool,user,{op:'disconnect',company,bank:'TBC',confirm:true})
+ const gone=await action(pool,user,{op:'disconnect',company,connection,bank:'TBC',confirm:true})
  assert.equal(gone.view?.accounts[0]?.connected,false)
  assert.equal((await db.query('SELECT sealed FROM ledger_connections')).rows[0].sealed,null)
+ const bog={...inp,bank:'BOG'}
+ const add=(id:string)=>({...snapshot,tail:'001'+id,account:'unique'+id,sealed:'protected'+id,rows:[{...snapshot.rows[0]!,ref:'bog'+id,bank:'BOG' as const}]})
+ const a=(await action(pool,user,bog,async()=>add('1'))).view!.accounts.find(x=>x.bank==='BOG')!
+ const res=await action(pool,user,{company,op:'connect',bank:'BOG',iban:'second',reuse:a.connection},async data=>{
+   assert.equal((data as {sealed:string}).sealed,'protected1')
+   return add('2')
+ })
+ assert.equal(res.view!.accounts.length,3)
+ assert.ok(!JSON.stringify(res.view).includes('protected'))
+ assert.ok(!JSON.stringify(res.view).includes('unique1'))
+ assert.equal(res.view!.entries.length,3)
+ const b=res.view!.accounts.find(x=>x.tail==='0012')!
+ await assert.rejects(action(pool,user,bog,async()=>add('2')),/duplicate/)
+ await assert.rejects(action(pool,user,{...bog,reuse:connection},async()=>add('3')),/credentials/)
+ await assert.rejects(action(pool,user,{op:'disconnect',bank:'BOG',company,confirm:true}),/choose_account/)
+ await reset()
+ const refresh=await action(pool,user,{company,op:'sync',bank:'BOG',connection:b.connection},async()=>({...add('2'),rows:[]}))
+ assert.deepEqual(refresh.view!.entries.map(e=>e.ref).sort(),['1','bog1'])
+ assert.equal(refresh.view!.entries.find(e=>e.ref==='bog1')!.connection,a.connection)
+ const disconnected=await action(pool,user,{op:'disconnect',bank:'BOG',company,connection:a.connection,confirm:true})
+ assert.deepEqual(disconnected.view!.accounts.filter(x=>x.connected).map(x=>x.connection),[b.connection])
  await db.exec('UPDATE ledger_members SET enabled=false')
  await assert.rejects(action(pool,user,{op:'view',company}),/access/)
+ }finally{await db.close()}
+})
+
+test('The upgrade keeps existing envelopes and ledger rows and supports preflight rollback',async()=>{
+ const {PGlite}=await import(process.env.UNDA_TEST_PGLITE||'@electric-sql/pglite')
+ const db=new PGlite()
+ try{
+  await db.exec('CREATE TABLE auth_user(id text PRIMARY KEY); CREATE TABLE schema_migrations(name text PRIMARY KEY);')
+  await db.exec(await readFile('db/migrations/0025_accounting.sql','utf8'))
+  await db.exec(`INSERT INTO ledger_companies DEFAULT VALUES;
+   INSERT INTO ledger_connections(company_id,bank,account_hash,tail,sealed,date_from,date_to) SELECT id,'TBC','test','0123','opaque',current_date,current_date FROM ledger_companies;
+   INSERT INTO ledger_rows(company_id,bank,ref,booked,amount,authorized,memo,partner,other_hash,foreign_hint,fingerprint)
+    SELECT id,'TBC','old',current_date,-1,true,'','','',false,'same' FROM ledger_companies`)
+  const upgrade=await readFile('db/migrations/0026_ledger_accounts.sql','utf8')
+  for(let n=0;n<2;n++){
+   await db.exec(upgrade)
+   assert.deepEqual((await db.query('SELECT ref,sealed FROM ledger_rows JOIN ledger_connections USING(company_id,bank,connection_id)')).rows,[{ref:'old',sealed:'opaque'}])
+   await db.exec(await readFile('scripts/accounting/rollback-0026.sql','utf8'))
+  }
  }finally{await db.close()}
 })

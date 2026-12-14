@@ -1,5 +1,5 @@
 import {request} from 'node:http'
-import {createHash} from 'node:crypto'
+import {createHash,randomUUID} from 'node:crypto'
 import type {Pool,PoolClient} from 'pg'
 import {analyse,respond,type Note,type Row,type Account,type Dashboard,type Bank} from './ledger'
 
@@ -23,18 +23,18 @@ export async function optionalAccess(db:DB,user:User){
 const today=()=>new Date(Date.now()+14400000).toISOString().slice(0,10)
 export async function loadBook(db:DB,g:Grant){
  const id=[g.company]
- const accounts=(await db.query<Account>(`SELECT bank,account_hash AS account,tail,available::float8 AS available,
+ const accounts=(await db.query<Account>(`SELECT connection_id::text AS connection,bank,account_hash AS account,tail,available::float8 AS available,
   sealed IS NOT NULL AS connected, to_char(synced_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS at,
   date_from::text AS "from",date_to::text AS "to",error_code AS error,
-  to_char(retry_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS retry FROM ledger_connections WHERE company_id=$1 ORDER BY bank DESC`,id)).rows
- const rows=(await db.query<Row>(`SELECT bank,ref,booked::text AS day,amount::float8 AS amount,authorized,memo,partner,other_hash AS other,kind,
+  to_char(retry_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS retry FROM ledger_connections WHERE company_id=$1 ORDER BY bank DESC,tail,connection_id`,id)).rows
+ const rows=(await db.query<Row>(`SELECT connection_id::text AS connection,bank,ref,booked::text AS day,amount::float8 AS amount,authorized,memo,partner,other_hash AS other,kind,
   foreign_hint AS "foreign",fingerprint AS fp FROM ledger_rows WHERE company_id=$1 AND present ORDER BY booked DESC,bank,ref`,id)).rows
  const notes=(await db.query<Note>(`SELECT id::text,case_key AS key, fingerprint AS fp,answer,response,decision,
   to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"') AS at FROM ledger_notes WHERE company_id=$1 ORDER BY id::bigint`,id)).rows
  const day=today()
  const book=analyse(rows,accounts,notes,day,v=>createHash('sha256').update(v).digest('hex'))
  const view:Dashboard={company:g.company,title:g.title,role:g.role,today:day,
-   accounts:accounts.map(({bank,connected,available,tail,at,from,to,error,retry})=>({bank,connected,available,tail,at,from,to,error,retry})),
+   accounts:accounts.map(({connection,bank,connected,available,tail,at,from,to,error,retry})=>({connection,bank,connected,available,tail,at,from,to,error,retry})),
    ...book}
  return {view,rows}
 }
@@ -52,20 +52,23 @@ async function read(input:object):Promise<Snapshot|Failure>{
   req.on('error',fail);req.end(JSON.stringify(input))
  })
 }
-async function writeSnapshot(db:PoolClient,c:string,bank:Bank,data:Snapshot){
+async function writeSnapshot(db:PoolClient,c:string,bank:Bank,connection:string,data:Snapshot){
  check(Array.isArray(data.rows)&&data.rows.length<=20000&&Number.isSafeInteger(data.available)&&data.to===today(),'incomplete')
- await db.query(`INSERT INTO ledger_connections (company_id,bank,account_hash,tail,sealed,available,synced_at,date_from,date_to,retry_at)
-  VALUES ($1,$2,$3,$4,$5,$6,now(),$7,$8,clock_timestamp()+$9::int*interval '1 second') ON CONFLICT(company_id,bank)
+ await db.query(`INSERT INTO ledger_connections (company_id,bank,account_hash,tail,sealed,available,synced_at,date_from,date_to,connection_id,retry_at)
+  VALUES ($1,$2,$3,$4,$5,$6,now(),$7,$8,$10,clock_timestamp()+$9::int*interval '1 second') ON CONFLICT(company_id,bank,connection_id)
   DO UPDATE SET sealed=excluded.sealed,available=excluded.available,synced_at=clock_timestamp(),date_from=excluded.date_from,
-  date_to=excluded.date_to,error_code=NULL,retry_at=excluded.retry_at`,[c,bank,data.account,data.tail,data.sealed,data.available,data.from,data.to,bank==='BOG'?65:15])
- await db.query('UPDATE ledger_rows SET present=false WHERE company_id=$1 AND bank=$2 AND booked BETWEEN $3 AND $4',[c,bank,data.from,data.to])
+  date_to=excluded.date_to,error_code=NULL,retry_at=excluded.retry_at`,[c,bank,data.account,data.tail,data.sealed,data.available,data.from,data.to,bank==='BOG'?65:15,connection])
+ await db.query('UPDATE ledger_rows SET present=false WHERE company_id=$1 AND bank=$2 AND booked BETWEEN $3 AND $4 AND connection_id=$5',[c,bank,data.from,data.to,connection])
  for(let start=0;start<data.rows.length;start+=500){
-  await db.query(`INSERT INTO ledger_rows (company_id,bank,ref,booked,amount,authorized,memo,partner,other_hash,kind,foreign_hint,fingerprint)
-   SELECT $1,$2,ref,day,amount,authorized,memo,partner,other,kind,"foreign",fp FROM jsonb_to_recordset($3::jsonb)
+  const batch=data.rows.slice(start,start+500)
+  const result=await db.query(`INSERT INTO ledger_rows (company_id,bank,connection_id,ref,booked,amount,authorized,memo,partner,other_hash,kind,foreign_hint,fingerprint)
+   SELECT $1,$2,$4,ref,day,amount,authorized,memo,partner,other,kind,"foreign",fp FROM jsonb_to_recordset($3::jsonb)
     AS t(ref text,day date,amount bigint,authorized boolean,memo text,partner text,other text,kind int,"foreign" boolean,fp text)
    ON CONFLICT(company_id,bank,ref) DO UPDATE SET booked=excluded.booked,amount=excluded.amount,authorized=excluded.authorized,
    memo=excluded.memo,partner=excluded.partner,other_hash=excluded.other_hash,kind=excluded.kind,
-   foreign_hint=excluded.foreign_hint,fingerprint=excluded.fingerprint,present=true`,[c,bank,JSON.stringify(data.rows.slice(start,start+500))])
+   foreign_hint=excluded.foreign_hint,fingerprint=excluded.fingerprint,present=true
+   WHERE ledger_rows.connection_id=excluded.connection_id RETURNING 1`,[c,bank,JSON.stringify(batch),connection])
+  check(result.rows.length===batch.length,'incomplete')
  }
 }
 export async function action(pool:Pool,user:User,input:Record<string,unknown>,reader=read){
@@ -88,6 +91,7 @@ export async function action(pool:Pool,user:User,input:Record<string,unknown>,re
   }
   check((await db.query('SELECT pg_try_advisory_xact_lock(hashtextextended($1,927)) AS ok',[c])).rows[0].ok,'busy')
   let failure=''
+  let linkId:string|null=null
   if(op==='reply'){
    const {view,rows}=await loadBook(db,g)
    const key=input.key
@@ -107,26 +111,39 @@ export async function action(pool:Pool,user:User,input:Record<string,unknown>,re
    await db.query('UPDATE ledger_companies SET title=$2 WHERE id=$1',[c,g.title])
   }else{
    check(g.role==='owner'&&(bank==='TBC'||bank==='BOG')&&['connect','sync','disconnect'].includes(op))
-   const old=(await db.query(`SELECT sealed, account_hash, retry_at>clock_timestamp() AS wait FROM ledger_connections WHERE company_id=$1 AND bank=$2 FOR UPDATE`,[c,bank])).rows[0]
+   const links=(await db.query<{id:string;sealed:string|null;account_hash:string;wait:boolean}>(`
+     SELECT connection_id::text id,sealed,account_hash,retry_at>clock_timestamp() AS wait
+     FROM ledger_connections WHERE company_id=$1 AND bank=$2 FOR UPDATE`,[c,bank])).rows
+   const old=links.find(x=>x.id===input.connection)
+   // A stale browser must never pick one of several accounts implicitly.
+   check(old||(op==='connect'&&input.connection==null),'choose_account')
+   linkId=old?.id??randomUUID()
    if(op==='disconnect'){
     check(old?.sealed&&input.confirm===true)
-    await db.query('UPDATE ledger_connections SET sealed=NULL,available=NULL,error_code=NULL,retry_at=NULL WHERE company_id=$1 AND bank=$2',[c,bank])
+    await db.query('UPDATE ledger_connections SET sealed=NULL,available=NULL,error_code=NULL,retry_at=NULL WHERE company_id=$1 AND bank=$2 AND connection_id=$3',[c,bank,linkId])
    }else{
     if(op==='sync')check(old?.sealed,'credentials')
-    if(op==='connect')check([input.id,input.secret,input.iban].every(v=>typeof v==='string'&&v.length>0&&v.length<=2048))
+    const source=links.find(x=>x.id===input.reuse)
+    const reuse=input.reuse!=null
+    if(reuse)check(op==='connect'&&!old&&bank==='BOG'&&source?.sealed,'credentials')
+    if(op==='connect')check((reuse?[input.iban]:[input.id,input.secret,input.iban]).every(v=>typeof v==='string'&&v.length>0&&v.length<=2048),'credentials')
     check(!old?.wait,'cooldown')
-    const snapshot=await reader({company:c,bank,...(op==='sync'?{sealed:old.sealed}:{credentials:{id:input.id,secret:input.secret,iban:input.iban}})})
+    const secrets=op==='sync'?{sealed:old!.sealed,storedAccount:old!.account_hash}:
+      reuse?{sealed:source!.sealed,storedAccount:source!.account_hash,newIban:input.iban}:
+      {credentials:{id:input.id,secret:input.secret,iban:input.iban}}
+    const snapshot=await reader({company:c,bank,...secrets,target:old?.account_hash,existing:links.filter(x=>x.id!==linkId).map(x=>x.account_hash)})
     check((await grants(db,user)).some(x=>x.company===c&&x.role==='owner'),'access')
     if('error' in snapshot){
      failure=snapshot.error
-     if(old&&op==='sync')await db.query("UPDATE ledger_connections SET error_code=$3,retry_at=clock_timestamp()+$4::int*interval '1 second' WHERE company_id=$1 AND bank=$2",[c,bank,failure,Math.max(snapshot.retry||0,bank==='BOG'?65:15)])
+     if(old&&op==='sync')await db.query("UPDATE ledger_connections SET error_code=$3,retry_at=clock_timestamp()+$4::int*interval '1 second' WHERE company_id=$1 AND bank=$2 AND connection_id=$5",[c,bank,failure,Math.max(snapshot.retry||0,bank==='BOG'?65:15),linkId])
     }else{
      check(!old||old.account_hash===snapshot.account,'different')
-     await writeSnapshot(db,c,bank,snapshot)
+     check(!links.some(x=>x.id!==linkId&&x.account_hash===snapshot.account),'duplicate')
+     await writeSnapshot(db,c,bank,linkId,snapshot)
     }
    }
   }
-  await db.query('INSERT INTO ledger_audit(company_id,actor,event,bank) VALUES($1,$2,$3,$4)',[c,user.id,failure?'failed':op,bank==='TBC'||bank==='BOG'?bank:null])
+  await db.query('INSERT INTO ledger_audit(company_id,actor,event,bank,connection_id) VALUES($1,$2,$3,$4,$5)',[c,user.id,failure?'failed':op,bank==='TBC'||bank==='BOG'?bank:null,linkId])
   const {view}=await loadBook(db,g)
   await db.query('COMMIT')
   return {view,failure}

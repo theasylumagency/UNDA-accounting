@@ -1,6 +1,6 @@
 'use client'
 import {useRef,useEffect,useState} from 'react'
-import {categories,states,gel,names,monthShift,formatMonth,type Bank,type Entry,type Case,type Category} from '../../lib/accounting/ledger'
+import {categories,states,gel,names,monthShift,formatMonth,type Bank,type Dashboard,type Entry,type Case,type Category} from '../../lib/accounting/ledger'
 type Speech={lang:string;start():void;abort():void;onresult:(e:{results:{transcript:string}[][]})=>void;onerror:()=>void;onend:()=>void}
 type Browser=Window & {SpeechRecognition?:new()=>Speech;webkitSpeechRecognition?:new()=>Speech}
 export type Run=(input:Record<string,unknown>)=>Promise<boolean>
@@ -11,27 +11,42 @@ export function Modal({close,children,title,busy}:{close:()=>void;children:React
   <header><h2>{title}</h2><button type="button" aria-label="დახურვა" disabled={busy} onClick={close}>×</button></header>{children}
  </dialog>
 }
-export function LinkBank({bank,run,busy,close,replace}:{bank:Bank;run:Run;busy:boolean;close:()=>void;replace:boolean}){
+export function LinkBank({bank,run,busy,close,connection,accounts,labelFor}:{bank:Bank;run:Run;busy:boolean;close:()=>void;connection:string|undefined;accounts:Dashboard['accounts'];labelFor:(id:string)=>string}){
  const tbc=bank==='TBC'
- return <Modal title={names[bank]} close={close} busy={busy}>
-  <p>მიუთითე კომპანიის ლარის ანგარიში. მონიშნე მხოლოდ ნაშთისა და ამონაწერის წაკითხვის უფლებები.</p>
-  <a className="ac-link" href={tbc?'https://developers.tbcbank.ge/docs/bis-production-environment':'https://api.bog.ge/docs/en/bonline/introduction'} target="_blank" rel="noopener noreferrer">როგორ მივიღო წვდომა</a>
+ const linked=accounts.filter(x=>x.bank===bank&&x.connected)
+ const [reuse,choose]=useState('')
+ return <Modal title={connection?labelFor(connection):names[bank]} close={close} busy={busy}>
+  <p>მიუთითე კომპანიის ლარის ანგარიში. საჭიროა მხოლოდ ნაშთისა და ამონაწერის წაკითხვა.</p>
+  {!tbc&&<details className="ac-how"><summary>როგორ გავმართო კავშირი საქართველოს ბანკში?</summary>
+   <p>ბიზნეს ინტერნეტბანკში გახსენი „სერვისები“ → „API ინტეგრაცია“. ავტომატური კავშირისთვის აირჩიე APISecretKey და შესაბამისი თანამშრომელი.</p>
+   <p>კომპანიის პროფილში გახსენი მომხმარებლების მართვა. არჩეული თანამშრომლის API უფლებებში გადაამოწმე ამონაწერი და ნაშთი თითოეულ საჭირო ანგარიშზე. გადარიცხვის უფლება არ დაგჭირდება.</p>
+   <p>UNDA-ში შეიყვანე API კლიენტის მონაცემები. თანამშრომლის პაროლი და ერთჯერადი კოდი აქ არ ჩაწერო.</p>
+  </details>}
+  <a className="ac-link" href={tbc?'https://developers.tbcbank.ge/docs/bis-production-environment':'https://bonline.bog.ge/admin/api/'} target="_blank" rel="noopener noreferrer">{tbc?'როგორ მივიღო წვდომა':'ბანკის API ინტეგრაციის გახსნა'}</a>
   <form autoComplete="off" onSubmit={async e=>{
    e.preventDefault()
    const el=e.currentTarget,form=new FormData(el)
-   const ok=await run({op:'connect',bank,iban:String(form.get('iban')).trim(),id:String(form.get('client')).trim(),secret:String(form.get('key')).trim()})
-   el.querySelector<HTMLInputElement>('[name=key]')!.value=''
+   const credentials=reuse?{reuse}:{id:String(form.get('client')).trim(),secret:String(form.get('key')).trim()}
+   const key=el.querySelector<HTMLInputElement>('[name=key]')
+   if(key)key.value=''
+   const ok=await run({op:'connect',bank,connection,iban:String(form.get('iban')).trim(),...credentials})
    if(ok){el.reset();close()}
   }}>
-   <label>IBAN · GEL<input name="iban" autoComplete="off" maxLength={34} placeholder={tbc?'GE•• TB…':'GE•• BG…'} required/></label>
-   <label>Client ID<input name="client" autoComplete="off" spellCheck={false} maxLength={2048} required/></label>
-   <label>Client Secret<input type="password" name="key" autoComplete="new-password" maxLength={2048} required/></label>
+   <label>IBAN · GEL<input name="iban" autoComplete="off" spellCheck={false} maxLength={48} placeholder={tbc?'GE•• TB…':'GE•• BG…'} required/></label>
+   {!tbc&&!connection&&linked.length>0&&<label>API კლიენტი<select value={reuse} onChange={e=>choose(e.target.value)} disabled={busy}>
+    <option value="">შევიყვან ID-ს და გასაღებს</option>
+    {linked.map(x=><option key={x.connection} value={x.connection}>{labelFor(x.connection)} · იგივე კლიენტი</option>)}
+   </select></label>}
+   {reuse?<p>ეს ანგარიში იმავე თანამშრომლის API უფლებებით შემოწმდება. ორივე ანგარიშს ცალ-ცალკე მართავ.</p>:<>
+    <label>Client ID<input name="client" autoComplete="off" spellCheck={false} maxLength={2048} required/></label>
+    <label>Client Secret<input type="password" name="key" autoComplete="new-password" maxLength={2048} required/></label>
+   </>}
    <p>გასაღები დაშიფრულად შეინახება. ჩაიტვირთება წინა და მიმდინარე თვის ოპერაციები. გადარიცხვა გამორთულია.</p>
-   <button className="ac-primary" disabled={busy}>{busy?'ბანკს ვუკავშირდები…':replace?'გასაღების შეცვლა':'ანგარიშის დაკავშირება'}</button>
+   <button className="ac-primary" disabled={busy}>{busy?'ბანკს ვუკავშირდები…':connection?'კავშირის განახლება':'ანგარიშის დაკავშირება'}</button>
   </form><div id="ledger-feedback" role="alert"/>
  </Modal>
 }
-export function Chat({task,entry,run,busy,close}:{task:Case;entry:Entry;run:Run;busy:boolean;close:()=>void}){
+export function Chat({task,entry,run,busy,close,accountLabel}:{task:Case;entry:Entry;accountLabel:string;run:Run;busy:boolean;close:()=>void}){
  const [answer,set]=useState(''),[recording,rec]=useState(false),[error,report]=useState(''),[remember,memo]=useState(false)
  const speech=useRef<Speech|null>(null)
  useEffect(()=>()=>{speech.current?.abort()},[])
@@ -54,7 +69,7 @@ export function Chat({task,entry,run,busy,close}:{task:Case;entry:Entry;run:Run;
  const isType=task.kind==='type',fixed=['waiting','transfer'].includes(task.kind)
  const picks:Category[]=entry.amount>0?['income','other']:['expense','foreign','pay','pension','tax','fee']
  return <Modal close={close} busy={busy} title={task.subject}>
-  <div className="ac-context">{names[entry.bank]} · {entry.day} · {gel(entry.amount)}<br/>{entry.partner} {entry.memo}</div>
+  <div className="ac-context">{accountLabel} · {entry.day} · {gel(entry.amount)}<br/>{entry.partner} {entry.memo}</div>
   <div className="ac-thread" ref={node=>{if(node)node.scrollTop=node.scrollHeight}}>
    <p>{task.reason}</p>
    {task.history.map(n=><div key={n.id}><div className="ac-mine">{n.answer}</div><small>{n.at.slice(0,10)} · UNDA</small><p>{n.response}</p></div>)}

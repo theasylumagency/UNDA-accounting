@@ -5,6 +5,18 @@ import {categories,states,gel,names,formatMonth,monthShift,type Bank,type Case,t
 import {amount,salary} from '../../lib/accounting/money'
 import {Chat,LinkBank,type Run} from './dialog'
 const errors:Record<string,string>={
+ duplicate:'ეს ანგარიში უკვე დამატებულია. განახლება ან ხელახლა დაკავშირება მის ბარათზე შეგიძლია.',
+ choose_account:'ანგარიშის მონაცემები განახლდა. გადატვირთე გვერდი და აირჩიე კონკრეტული ანგარიში.',
+ iban_bank:'IBAN სხვა ბანკს ეკუთვნის. შეამოწმე ბანკის არჩევანი.',
+ iban_checksum:'IBAN-ის საკონტროლო ციფრები არ ემთხვევა. თავიდან დააკოპირე სრული ნომერი.',
+ statement_iban:'ამონაწერში სხვა IBAN აღმოჩნდა. ოპერაციები არ ჩატვირთულა. (BG-01)',
+ statement_currency:'ამონაწერის ვალუტა ლარს არ ემთხვევა. ოპერაციები არ ჩატვირთულა. (BG-02)',
+ statement_missing:'ამონაწერის ჩანაწერს ანგარიშის ნომერი აკლია. იმპორტი შეჩერდა. (BG-03)',
+ statement_masked:'ბანკმა დაფარული ნომერი დააბრუნა. სრული IBAN ვერ შევადარე. (BG-04)',
+ statement_local:'ამონაწერში IBAN-ის ნაცვლად შიდა ნომერია. იმპორტი შეჩერდა. (BG-05)',
+ statement_shape:'ამონაწერში ანგარიშის ნომრის ფორმატი ვერ ამოვიცანი. იმპორტი შეჩერდა. (BG-06)',
+ auth_token:'ბანკმა მოქმედი ავტორიზაციის ტოკენი არ დააბრუნა.',
+ balance_format:'ამონაწერი მიღებულია. ბანკის პასუხში ნაშთი ვერ წავიკითხე.',
  credentials:'შეამოწმე ID და გასაღები.',iban:'შეამოწმე IBAN და არჩეული ბანკი.',permission:'ბანკმა მოთხოვნა არ მიიღო. გადაამოწმე IBAN, ბიზნეს API-ის წვდომა და გასაღები.',
  different:'ანგარიშის შეცვლა არ შეიძლება გასაღების განახლებისას. გამოიყენე იგივე IBAN.',
  rate:'ბანკის მოთხოვნების ლიმიტი ამოიწურა. ცოტა ხანში სცადე.',scope:'ბანკმა მხოლოდ წაკითხვის უფლება ვერ დაადასტურა.',
@@ -13,7 +25,19 @@ const errors:Record<string,string>={
  network:'ბანკთან კავშირი ვერ მოხერხდა. შეამოწმე სერვისის მდგომარეობა.',format:'ბანკის პასუხი ვერ დამუშავდა. მონაცემები არ შეცვლილა.',
  account:'ამონაწერის ანგარიში ან ვალუტა არ ემთხვევა.',locked:'შენახული გასაღები ვერ გაიხსნა. დაუკავშირდი ადმინისტრატორს.'
 }
-const fail=(code:string)=>errors[code]??'მოთხოვნა ვერ შესრულდა. წინა მონაცემები გადაამოწმე.'
+function fail(code:string){
+ if(Object.hasOwn(errors,code))return errors[code]!
+ const parts=/^(auth|statement|balance)_(http[0-9]{3}|rate|network|json|limit|provider)$/.exec(code)
+ if(!parts)return 'მოთხოვნა ვერ შესრულდა. წინა მონაცემები გადაამოწმე.'
+ const [,step,reason]=parts
+ const label=step==='auth'?'ავტორიზაცია':step==='balance'?'ნაშთის წაკითხვა':'ამონაწერის წაკითხვა'
+ if(reason==='rate')return label+' · ბანკის ლიმიტი ამოიწურა. დაელოდე მინიმუმ ერთ წუთს.'
+ if(reason==='network')return label+' · ბანკთან კავშირი შეწყდა. სცადე მოგვიანებით.'
+ if(!reason?.startsWith('http'))return label+' · ბანკის პასუხი ვერ დამუშავდა.'
+ const info=step==='auth'?'გადაამოწმე API კლიენტის ტიპი, ID და გასაღები.':
+   'გადაამოწმე არჩეული ანგარიშის ნომერი და ამ ანგარიშზე შესაბამისი API უფლება.'
+ return label+' · HTTP '+reason.slice(4)+' · '+(['http400','http401','http403','http404'].includes(reason)?info:'ბანკმა მოთხოვნა ვერ შეასრულა.')
+}
 const tabs=['მიმოხილვა','საკითხები','ოპერაციები','ბანკები','გეგმა']
 const banks:Bank[]=['TBC','BOG']
 function dateTime(s:string){return new Date(s).toLocaleString('ka-GE',{dateStyle:'short',timeStyle:'short',timeZone:'Asia/Tbilisi'})}
@@ -28,8 +52,9 @@ function hypothetical(entry:Entry):Case{
 export function Desk({company,companies}:{company:string;companies:{id:string;name:string}[]}){
  const router=useRouter()
  const [view,show]=useState<Dashboard|null>(null),[notice,message]=useState(''),[busy,working]=useState(false)
- const [tab,go]=useState(0),[linkBank,link]=useState<Bank|null>(null),[selected,select]=useState('')
+ const [tab,go]=useState(0),[linkBank,link]=useState<{bank:Bank;connection?:string}|null>(null),[selected,select]=useState('')
  const [query,filter]=useState(''),[state,byState]=useState('open'),[period,periodOf]=useState('all'),[more,limit]=useState(60)
+ const [accountFilter,filterAccount]=useState('')
  const inFlight=useRef(false)
  const run:Run=async input=>{
   if(inFlight.current)return false
@@ -55,9 +80,9 @@ export function Desk({company,companies}:{company:string;companies:{id:string;na
     for(const a of data.accounts){
      if(cancelled)break
      if(!a.connected||Date.now()-Date.parse(a.at)<90000||Date.parse(a.retry||'')>Date.now())continue
-     const res=await post(company,{op:'sync',bank:a.bank})
+     const res=await post(company,{op:'sync',bank:a.bank,connection:a.connection})
      if(res.view&&!cancelled)show(res.view)
-     if(res.failure&&!cancelled)message(names[a.bank]+' · '+fail(res.failure))
+     if(res.failure&&!cancelled)message(names[a.bank]+' ••'+a.tail+' · '+fail(res.failure))
     }
    }catch{if(!cancelled)message(fail('network'))}
    finally{if(!cancelled){inFlight.current=false;working(false)}}
@@ -91,31 +116,38 @@ export function Desk({company,companies}:{company:string;companies:{id:string;na
  const entry=byRef.get(chosen?.ref??selected.slice(5))
  const now=chosen??(entry&&hypothetical(entry))
  const badge=busy?'მიმდინარეობს განახლება':view.accounts.some(a=>a.error)?'ბოლო განახლება ვერ დასრულდა':connected.length?'მხოლოდ წაკითხვა':'მზადაა დასაკავშირებლად'
+ const labelFor=(key:string)=>{
+   const a=view.accounts.find(x=>x.connection===key)
+   return a?a.bank+' ••'+a.tail+(view.accounts.some(b=>b.connection!==key&&b.bank===a.bank&&b.tail===a.tail)?' · '+key.slice(0,5):''):''
+ }
  const cards=<div className="ac-banks">{banks.map(bank=>{
-   const a=view.accounts.find(x=>x.bank===bank)
+   const linked=view.accounts.filter(x=>x.bank===bank)
    return <article className="ac-panel" key={bank}>
-    <div className="ac-row"><span className={'ac-bank '+bank}>{bank}</span><h3>{names[bank]}</h3><small>{a?.connected?'მიბმულია':'დაუკავშირებელია'}</small></div>
-    {!a?<p>დააკავშირე GEL ანგარიში. დაგჭირდება ბიზნეს ბანკის API-ის მონაცემები და IBAN.</p>:<>
+    <div className="ac-row"><span className={'ac-bank '+bank}>{bank}</span><h3>{names[bank]}</h3><small>{linked.length?linked.filter(x=>x.connected).length+' აქტიური':'დაუკავშირებელია'}</small></div>
+    {!linked.length&&<p>დააკავშირე ლარის ანგარიში. დაგჭირდება ბიზნეს ბანკის API კლიენტის მონაცემები და IBAN.</p>}
+    {linked.map(a=><section className="ac-connection" key={a.connection}>
+     <div className="ac-row"><b>{labelFor(a.connection)}</b><small>{a.connected?'მიბმულია':'გათიშულია'}</small></div>
      <strong className="ac-value">{a.connected?gel(a.available):'კავშირი გამორთულია'}</strong>
-     <p>•••• {a.tail} · {dateTime(a.at)}<br/>{a.from} — {a.to}</p>
+     <p>{dateTime(a.at)}<br/>{a.from} — {a.to}</p>
      {a.error&&<p role="alert">ძველი ნაშთი · {fail(a.error)}</p>}
-    </>}
-    {owner&&<div className="ac-tools">
-     {a?.connected&&<button className="ac-primary" disabled={busy} onClick={()=>run({op:'sync',bank})}>განახლება</button>}
-     <button className={a?.connected?'ac-sub':'ac-primary'} disabled={busy} onClick={()=>{link(bank);message('')}}>{a?.connected?'გასაღების შეცვლა':'დაკავშირება'}</button>
-     {a?.connected&&<button className="ac-danger" disabled={busy} onClick={()=>{if(confirm('წავშალო შენახული გასაღები და შევწყვიტო განახლება? ოპერაციები და პასუხები ისტორიაში დარჩება.'))void run({op:'disconnect',bank,confirm:true})}}>გათიშვა</button>}
-    </div>}
+     {owner&&<div className="ac-tools">
+      {a.connected&&<button className="ac-primary" disabled={busy} onClick={()=>run({op:'sync',bank,connection:a.connection})}>განახლება</button>}
+      <button className="ac-sub" disabled={busy} onClick={()=>{link({bank,connection:a.connection});message('')}}>{a.connected?'გასაღების შეცვლა':'ხელახლა დაკავშირება'}</button>
+      {a.connected&&<button className="ac-danger" disabled={busy} onClick={()=>{if(confirm(labelFor(a.connection)+' · გავთიშო მხოლოდ ეს ანგარიში? მისი გასაღები წაიშლება. სხვა ანგარიშები, ოპერაციები და პასუხები შენარჩუნდება.'))void run({op:'disconnect',bank,connection:a.connection,confirm:true})}}>გათიშვა</button>}
+     </div>}
+    </section>)}
+    {owner&&<button className={linked.length?'ac-sub':'ac-primary'} disabled={busy} onClick={()=>{link({bank});message('')}}>{linked.length?'+ ანგარიშის დამატება':'დაკავშირება'}</button>}
    </article>
  })}</div>
  const issues=(items:Case[])=><div>{items.map(c=>{
   const row=byRef.get(c.ref)
   return <button key={c.key} className="ac-line" onClick={()=>{message('');select(c.key)}}>
-   <div><strong>{c.subject}</strong><p>{c.reason}</p><small>{c.day} · {row?names[row.bank]:''} {c.kind!=='fund'&&c.kind!=='tax'&&row?gel(row.amount):''}</small>
-   {c.evidence.slice(0,5).map(ref=>{const e=byRef.get(ref);return e&&<small key={ref}><br/>{names[e.bank]} · {e.day} · {gel(e.amount)}</small>})}</div>
+   <div><strong>{c.subject}</strong><p>{c.reason}</p><small>{c.day} · {row?labelFor(row.connection):''} {c.kind!=='fund'&&c.kind!=='tax'&&row?gel(row.amount):''}</small>
+   {c.evidence.slice(0,5).map(ref=>{const e=byRef.get(ref);return e&&<small key={ref}><br/>{labelFor(e.connection)} · {e.day} · {gel(e.amount)}</small>})}</div>
    <span className={'ac-state s-'+c.state}>{states[c.state]}</span></button>
  })}{!items.length&&<p>ამ სიაში საკითხები ჯერ არ არის.</p>}</div>
  const list=view.cases.filter(c=>state==='open'?c.state!=='done':state==='all'||c.state===state)
- const results=relevant.filter(e=>[names[e.bank],e.bank,e.day,e.memo,e.partner,categories[e.category],String(e.amount/100)].join(' ').toLowerCase().includes(query.toLowerCase()))
+ const results=relevant.filter(e=>(!accountFilter||e.connection===accountFilter)&&[labelFor(e.connection),names[e.bank],e.bank,e.day,e.memo,e.partner,categories[e.category],String(e.amount/100)].join(' ').toLowerCase().includes(query.toLowerCase()))
  const picker=<select aria-label="ამონაწერის პერიოდი" value={period} onChange={e=>periodOf(e.target.value)}><option value="all">ყველა თვე</option>{periods.map(m=><option key={m} value={m}>{formatMonth(m)}</option>)}</select>
  return <main className="ac">
   <header className="ac-intro"><div><span>{view.title||'UNDA Accounting'}</span><h1>ბუღალტერია</h1></div>
@@ -123,31 +155,32 @@ export function Desk({company,companies}:{company:string;companies:{id:string;na
   </header>
   <nav className="ac-tabs" aria-label="ბუღალტერია">{tabs.map((name,i)=><button key={name} aria-pressed={tab===i} onClick={()=>click(i)}>{name}{i===1&&open.length>0&&<b>{open.length}</b>}</button>)}</nav>
   {notice&&<p role="alert" className="ac-alert">{notice}</p>}
-  {tab===0&&(!view.accounts.length?<><div className="ac-welcome"><h2>რომელი ბანკით დავიწყოთ?</h2><p>პირველი კავშირისას წავიკითხავ წინა და მიმდინარე თვის ამონაწერს. მეორე ბანკის დამატებისას ორივე ანგარიშს შევადარებ.</p></div>{cards}</>:<>
+  {tab===0&&(!view.accounts.length?<><div className="ac-welcome"><h2>რომელი ბანკით დავიწყოთ?</h2><p>პირველი კავშირისას წავიკითხავ წინა და მიმდინარე თვის ამონაწერს. შემდეგ შევადარებ ყველა დამატებული ანგარიშის ოპერაციებს.</p></div>{cards}</>:<>
     <div className="ac-line ac-top"><h2>ანგარიშები</h2>{picker}</div>
     <div className="ac-stats">
-     <button onClick={()=>click(3)}><span>ბოლო ნაშთი · {connected.length} ანგარიში</span><b>{connected.length?gel(total):'—'}</b><small>{connected.map(a=>a.bank+' · '+dateTime(a.at)+(a.error?' · ძველი':'')).join(' / ')}</small></button>
+     <button onClick={()=>click(3)}><span>ბოლო ნაშთი · {connected.length} ანგარიში</span><b>{connected.length?gel(total):'—'}</b><small>{connected.map(a=>labelFor(a.connection)+' · '+dateTime(a.at)+(a.error?' · ძველი':'')).join(' / ')}</small></button>
      <div><span>ჩარიცხვები</span><b>{gel(incoming)}</b><small>შიდა გადატანების გარეშე</small></div>
      <div><span>გადახდები</span><b>{gel(outgoing)}</b><small>მოლოდინში მყოფი თანხების გარეშე</small></div>
     </div>
     <section className="ac-panel"><div className="ac-row"><h2>ღია საკითხები · {open.length}</h2><button className="ac-link" onClick={()=>click(1)}>ყველას ნახვა</button></div>{issues(open.slice(0,4))}</section>
-    {connected.length<2&&<button className="ac-sub" onClick={()=>click(3)}>ბანკის დამატება</button>}
+    {owner&&<button className="ac-sub" onClick={()=>click(3)}>ანგარიშის დამატება</button>}
   </>)}
   {tab===1&&<section className="ac-panel"><div className="ac-row"><h2>საკითხები</h2><select value={state} aria-label="საკითხის სტატუსი" onChange={e=>byState(e.target.value)}><option value="open">ყველა ღია</option>{Object.entries(states).map(([k,v])=><option key={k} value={k}>{v}</option>)}<option value="all">სრული ისტორია</option></select></div>{issues(list.slice(0,more))}{list.length>more&&<button className="ac-sub" onClick={()=>limit(more+60)}>მეტის ჩვენება</button>}</section>}
   {tab===2&&<section className="ac-panel"><div className="ac-row"><h2>ოპერაციები · {results.length}</h2>{picker}</div>
+   {view.accounts.length>1&&<select aria-label="ანგარიში" value={accountFilter} onChange={e=>{filterAccount(e.target.value);limit(60)}}><option value="">ყველა ანგარიში</option>{view.accounts.map(a=><option key={a.connection} value={a.connection}>{labelFor(a.connection)}</option>)}</select>}
    <input aria-label="ძიება" placeholder="მოძებნე პარტნიორი, თანხა ან კატეგორია" value={query} onChange={e=>filter(e.target.value)}/>
    {results.slice(0,more).map(e=><button key={e.ref} className="ac-line" disabled={e.category==='transfer'||!e.authorized} onClick={()=>select('type:'+e.ref)}>
-    <div><small>{e.bank} · {e.day}</small><strong>{e.partner||categories[e.category]}</strong><p>{e.memo}</p><small>{categories[e.category]} · {e.why}</small></div>
+    <div><small>{labelFor(e.connection)} · {e.day}</small><strong>{e.partner||categories[e.category]}</strong><p>{e.memo}</p><small>{categories[e.category]} · {e.why}</small></div>
     <strong className={e.amount>0?'s-done':''}>{gel(e.amount)}</strong></button>)}
    {!results.length&&<p>ოპერაცია არ მოიძებნა.</p>}{results.length>more&&<button className="ac-sub" onClick={()=>limit(more+60)}>მეტის ჩვენება</button>}
   </section>}
   {tab===3&&<>{cards}{owner&&<form className="ac-panel" onSubmit={e=>{e.preventDefault();void run({op:'company',title:new FormData(e.currentTarget).get('title')})}}>
    <label>კომპანიის სახელი<input name="title" defaultValue={view.title} maxLength={100} required/></label><button className="ac-sub" disabled={busy}>შენახვა</button></form>}
-   <p>კავშირი ერთ ლარის ანგარიშს მოიცავს თითო ბანკზე. გათიშვისას შენახული გასაღები იშლება. გადმოტანილი ოპერაციები და პასუხები რჩება.</p></>}
+   <p>შეგიძლია ერთი ბანკის რამდენიმე ლარის ანგარიში დაამატო. გათიშვისას მხოლოდ არჩეული ანგარიშის გასაღები იშლება. გადმოტანილი ოპერაციები და პასუხები რჩება.</p></>}
   {tab===4&&<Plan total={connected.length&&!connected.some(a=>a.error)?total:null} view={view}/>}
   <footer>კატეგორიები წინასწარი შეფასებაა. გადარიცხვები და დეკლარაციები არ იგზავნება. მონაცემები გამოდის დამატებული ანგარიშებიდან. RS.ge ჯერ არ არის დაკავშირებული.</footer>
-  {linkBank&&<LinkBank bank={linkBank} run={run} busy={busy} close={()=>link(null)} replace={view.accounts.some(a=>a.bank===linkBank&&a.connected)}/>}
-  {entry&&now&&<Chat key={now.key} task={now} entry={entry} close={()=>select('')} busy={busy} run={run}/>}
+  {linkBank&&<LinkBank bank={linkBank.bank} connection={linkBank.connection} accounts={view.accounts} labelFor={labelFor} run={run} busy={busy} close={()=>link(null)}/>}
+  {entry&&now&&<Chat key={now.key} task={now} entry={entry} accountLabel={labelFor(entry.connection)} close={()=>select('')} busy={busy} run={run}/>}
  </main>
 }
 

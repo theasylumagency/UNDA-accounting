@@ -5,8 +5,8 @@ import {fetchAccount,interval} from '../scripts/accounting/reader.mjs'
 import {analyse,respond,type Row,type Account,type Note} from '../src/lib/accounting/ledger'
 import {salary,amount} from '../src/lib/accounting/money'
 const today='2026-12-13',date=new Date(today+'T10:00Z')
-const row:Row={ref:'r1',bank:'TBC',day:'2026-11-10',fp:'f1',amount:-10000,authorized:true,other:'',kind:30,memo:'',partner:'',foreign:false}
-const acc=(bank:'BOG'|'TBC',account:string):Account=>({bank,account,tail:'1234',available:50000,from:'2026-11-01',to:today,error:null,retry:null,at:today,connected:true})
+const row:Row={connection:'tb',ref:'r1',bank:'TBC',day:'2026-11-10',fp:'f1',amount:-10000,authorized:true,other:'',kind:30,memo:'',partner:'',foreign:false}
+const acc=(bank:'BOG'|'TBC',account:string):Account=>({bank,account,connection:account,tail:'1234',available:50000,from:'2026-11-01',to:today,error:null,retry:null,at:today,connected:true})
 const accounts=[acc('TBC','tb'),acc('BOG','bg')]
 test('Tbilisi calendar rolls December into January',()=>{
  assert.deepEqual(interval(new Date('2026-12-31T20:00:00Z')),{from:'2026-12-01',to:'2027-01-01'})
@@ -19,7 +19,9 @@ test('money uses integer tetri in both directions',()=>{
  }
 })
 test('pair reciprocal IBANs only, flag duplicate candidates, ignore pending transfer',()=>{
- const one={...row,other:'bg'},two:Row={...row,bank:'BOG',ref:'r2',other:'tb',amount:10000}
+ const one={...row,other:'bg'},two:Row={...row,connection:'bg',bank:'BOG',ref:'r2',other:'tb',amount:10000}
+ const same=analyse([{...one,bank:'BOG'},two],[acc('BOG','tb'),acc('BOG','bg')],[],today)
+ assert.deepEqual(same.entries.map(r=>r.paired),['r2','r1'])
  const {entries}=analyse([one,two],accounts,[],today)
  assert.deepEqual(entries.map(r=>r.paired),['r2','r1'])
  assert.ok(entries.every(r=>r.category==='transfer'))
@@ -57,8 +59,8 @@ test('payment is not VAT evidence; rules are consented, scoped and reversible',(
  assert.equal(respond(q,a,'არ ვიცი','').decision.state,'ask')
  assert.equal(respond(q,a,'ადგილობრივი','expense').decision.remember,undefined)
 })
-function iban(bank:string){
- const body=bank+'0'.repeat(16),n=BigInt((body+'GE00').replace(/[A-Z]/g,c=>String(c.charCodeAt(0)-55)))
+function iban(bank:string,last='0'){
+ const body=bank+'0'.repeat(15)+last,n=BigInt((body+'GE00').replace(/[A-Z]/g,c=>String(c.charCodeAt(0)-55)))
  return 'GE'+String(BigInt(98)-n%BigInt(97)).padStart(2,'0')+body
 }
 const key=randomBytes(32),company='f'.repeat(36)
@@ -106,3 +108,57 @@ for(const bank of ['TBC','BOG']){
   for(const mode of ['partial','repeat','wrong','busy',...(tb?['scope']:[])])await assert.rejects(read(mode))
  })
 }
+
+test('BOG: separate authentication, statement and balance errors without leaking response data',async()=>{
+ const req={bank:'BOG',company,credentials:{iban:iban('BG'),id:'demo',secret:'fake'}}
+ for(const [idx,code] of ['auth_http401','statement_http403','balance_http403'].entries()){
+  let i=0
+  await assert.rejects(fetchAccount(req,key,async()=>{
+   if(i++===idx)return new Response('never disclose',{status:idx===0?401:403})
+   return Response.json({access_token:'token',totalCount:0,records:[]})
+  },date),{message:code})
+ }
+})
+test('BOG: two GEL IBANs share an approved client only by request, sealed separately',async()=>{
+ const number=iban('BG'),second=iban('BG','1')
+ const gateway=(account:string)=>async(input:unknown)=>{
+  const url=String(input)
+  if(url.endsWith('/token'))return Response.json({access_token:'token'})
+  assert.ok(url.includes('/'+account+'/GEL'))
+  if(url.includes('/accounts/'))return Response.json({AvailableBalance:10})
+  return Response.json({totalCount:1,records:[{entryId:'stable',entryAccountNumber:account+'GEL',entryDate:today,entryAmountCredit:'12.00'}]})
+ }
+ const base={bank:'BOG',company}
+ const first=await fetchAccount({...base,credentials:{iban:'IBAN: '+number.slice(0,4)+'-'+number.slice(4)+' GEL',id:'demo',secret:'fake'}},key,gateway(number),date)
+ const request={...base,sealed:first.sealed,storedAccount:first.account,newIban:second,existing:[first.account]}
+ const next=await fetchAccount(request,key,gateway(second),date)
+ assert.notEqual(first.sealed,next.sealed)
+ assert.notEqual(first.rows[0].ref,next.rows[0].ref)
+ await assert.rejects(fetchAccount({...request,newIban:number},key,gateway(number),date),/duplicate/)
+ await assert.rejects(fetchAccount({...request,newIban:second+'USD'},key,gateway(second),date),/iban/)
+ assert.deepEqual(await fetchAccount({...base,sealed:next.sealed},key,gateway(second),date),next)
+})
+
+test('BOG checks every row, keeps full account identity and rejects mismatches before reading a balance',async()=>{
+ const full=iban('BG','3')
+ const req={bank:'BOG',company,credentials:{iban:full,id:'test',secret:'example'}}
+ let balanceCalls=0
+ const read=(entryAccountNumber:unknown,entryCurrency:unknown)=>fetchAccount(req,key,async(input:unknown)=>{
+  const url=String(input)
+   if(url.endsWith('/token'))return Response.json({access_token:'token'})
+   if(url.includes('/accounts/')){balanceCalls++;return Response.json({availableBalance:12})}
+   const row={entryAccountNumber:full,entryDate:today,entryAmountDebit:'5.00',entryId:1}
+   return Response.json({totalCount:2,records:[row,{...row,entryId:2,entryAccountNumber,entryCurrency}]})
+ },date)
+ const failures=[
+   [iban('BG','2')+'GEL','GEL','statement_iban'],[full+'USD','GEL','statement_currency'],
+   [full,'USD','statement_currency'],[null,'GEL','statement_missing'],[full.slice(-16),'GEL','statement_local'],
+   ['GE**BG****1234','GEL','statement_masked'],['invalid','GEL','statement_shape']
+ ] as const
+ for(const [account,currency,message] of failures)await assert.rejects(read(account,currency),{message})
+ assert.equal(balanceCalls,0)
+ for(const form of [full,full+' GEL',full+'/GEL',full+' (GEL)',full+'.GEL','GEL '+full,full.toLowerCase()]){
+   assert.equal((await read(form,'gel ')).rows.length,2)
+ }
+ assert.equal((await read(full,981)).rows.length,2)
+})

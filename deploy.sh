@@ -1,5 +1,5 @@
 #!/bin/bash
-# Combined release from the verified pilot and a clean, versioned Accounting checkout.
+# Upgrade an existing UNDA Accounting v2 deployment. No bank login, bank HTTP calls or key rotation.
 set -Eeuo pipefail
 umask 077
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -15,14 +15,12 @@ exec 9>/run/lock/unda-public.lock
 flock -n 9 || stop 'another deployment is running'
 site=/etc/nginx/sites-enabled/unda-sandbox
 unit=/etc/systemd/system/unda-accounts.service
-old=/srv/unda/releases/0ed2ce12c032
+old=/srv/unda/releases/d01bf1e95ef3
 release=/srv/unda/releases/${rev:0:12}
 units=/etc/systemd/system
 vault=/etc/unda-bank-v2
 broker=/opt/unda-bank-v2
 name=unda-accounts
-previous=/opt/unda-ledger
-backup=/var/backups/unda-ledger-${rev:0:12}
 check_http(){
  local path=$1 expected=$2 code
  for _ in {1..15}; do
@@ -33,155 +31,109 @@ check_http(){
  echo "HTTP check failed ($code) $path" >&2
  return 1
 }
-restore(){
- set +e
- echo "UNDA_RESTORING"
- if [[ -d "$backup/pilot" && ! -e "$previous" ]]; then mv -T "$backup/pilot" "$previous" || return 1; fi
- if [[ -e "$backup/key.cred" && ! -e /etc/unda-tbc/account.cred ]];then
-   install -m 0600 "$backup/key.cred" /etc/unda-tbc/account.cred || return 1
- fi
- install -m 0644 "$backup/unit" "$unit" || return 1
- install -m 0644 "$backup/site" "$site" || return 1
- systemctl daemon-reload || return 1
- systemctl enable --now unda-ledger-feed.socket unda-ledger-web.socket || return 1
- systemctl restart "$name" || return 1
- nginx -t && systemctl reload nginx || return 1
- check_http /login 200 && check_http /accounting/ 303 || return 1
- systemctl disable --now unda-bank-v2.socket >/dev/null 2>&1
- systemctl stop unda-bank-v2.service >/dev/null 2>&1
- echo "UNDA_PREVIOUS_VERSION_RESTORED"
+
+[[ $# == 0 ]] || stop 'no extra arguments expected'
+sql(){ runapp psql -X -w -qAt -v ON_ERROR_STOP=1 -d unda "$@"; }
+check_live(){
+ check_http /login 200 || return 1
+ check_http /accounting 307 || return 1
+ local code
+ code=$(curl -q -s --resolve app.unda.pro:443:127.0.0.1 --noproxy '*' --max-time 10 -H 'Origin: https://app.unda.pro' -H 'Content-Type: application/json' -H 'X-UNDA: accounting' -d '{"op":"view"}' -o /dev/null -w '%{http_code}' https://app.unda.pro/accounting/action) || return 1
+ [[ $code == 401 ]] || return 1
+ runapp node scripts/accounting/probe.mjs || return 1
 }
 current=$(systemctl show --value -p WorkingDirectory "$name")
-case ${1:-deploy} in
- deploy|rollback|retire-pilot) ;;
- *) stop 'expected deploy, rollback or retire-pilot' ;;
-esac
-if [[ ${1:-} == retire-pilot ]];then
- [[ $current == "$release" && -f "$backup/complete" && $(stat -c '%U:%a' "$backup") == root:700 ]] || stop 'not current'
- [[ ! -e "$previous" && ! -e /etc/unda-tbc/account.cred ]] || stop 'unexpected active pilot'
- cmp -s "$site" "$release/scripts/auth/accounts.conf" || stop 'nginx changed'
- check_http /login 200
- check_http /accounting 307
+if [[ "$current" == "$release" ]];then
  cd "$release"
- runapp node scripts/accounting/probe.mjs
- # Explicit post-verification cleanup. Never remove a database backup or a current credential.
- [[ ! -L "$backup/pilot" ]] || stop 'unexpected checkpoint'
- touch "$backup/retired"
- for file in index.html owner service.py Noto-license.txt previous.conf; do
-   rm -f -- "$backup/pilot/$file"
- done
- rm -f -- "$backup/key.cred"
- if [[ -d "$backup/pilot" ]]; then rmdir "$backup/pilot"; fi
- echo "UNDA_PILOT_RETIRED"
+ check_live
+ [[ $(sql -c "SELECT count(*) FROM schema_migrations WHERE name='0026_ledger_accounts.sql'") == 1 ]]
+ echo "UNDA_ACCOUNTING_V21_READY ${rev:0:12}"
  exit
 fi
-if [[ ${1:-} == rollback ]];then
- [[ ! -e "$backup/retired" && -d "$backup/pilot" ]] || stop 'pilot not available'
- [[ -d "$backup" && $current == "$release" && -f "$backup/complete" ]] || stop 'not the current release'
- cmp -s "$site" "$release/scripts/auth/accounts.conf" || stop 'nginx changed'
- restore || stop 'check old services'
- exit
-fi
-if [[ $current == "$release" && -f "$backup/complete" ]];then
- cd "$release"
- check_http /login 200; check_http /accounting 307; runapp node scripts/accounting/probe.mjs
- echo "UNDA_ACCOUNTING_V2_READY ${rev:0:12}"
- exit
-fi
-[[ $current == "$old" && -f "$old/package-lock.json" && -d "$old/node_modules" ]] || stop 'check base release'
-[[ -f "$site" && ! -L "$site" && -f "$unit" && ! -L "$unit" ]] || stop 'check configuration'
-[[ $(sha256sum "$site"|cut -d' ' -f1) == 7fb93ace559f157b6209b411b8af4c8a86bff28d4b3d489090fd8f342c6929b7 ]] || stop 'prior nginx configuration differs'
-[[ $(stat -c '%U:%a' "$previous/owner") == root:640 ]] && grep -Eq '^[a-f0-9]{64}$' "$previous/owner" || stop 'check pilot identity'
-[[ -s /srv/unda/app/.env.local && -f /etc/unda-accounts.env && -f /etc/unda-flitt-test.env ]] || stop 'check accounts environment'
-sed "s|RELEASE|$old|g" "$old/scripts/auth/unda-accounts.service" | cmp -s - "$unit" || stop 'prior application service differs'
+[[ "$current" == "$old" && -d "$old/node_modules" && ! -e "$release" ]] || stop 'check current release'
+[[ -f "$unit" && ! -L "$unit" && -s "$vault/master.cred" ]] || stop 'check installation'
+cd "$old"
+cmp -s scripts/auth/accounts.conf "$site" || stop 'proxy settings changed'
+sed "s|RELEASE|$old|g" scripts/auth/unda-accounts.service | cmp -s - "$unit" || stop 'application service changed'
+cmp -s scripts/accounting/reader.mjs "$broker/reader.mjs" || stop 'reader changed'
+cmp -s scripts/accounting/broker.mjs "$broker/broker.mjs" || stop 'broker changed'
 systemctl is-active --quiet "$name"
-systemctl is-active --quiet unda-ledger-web.socket
-nginx -t
-check_http /login 200
-check_http /accounting/ 303
-if [[ -d "$backup" ]];then
- mv -T "$backup" "$backup.previous.$(date +%s)"
-fi
-install -d -m 0700 "$backup"
-cp -a "$site" "$backup/site"
+systemctl is-active --quiet unda-bank-v2.socket
+check_live
+backup=$(mktemp -d /var/backups/unda-accounting-XXXXXXXX)
+echo "UNDA_CHECKPOINT $backup"
 cp -a "$unit" "$backup/unit"
-echo "UNDA_ACCOUNTING_BUILD ${rev:0:12}"
-# Use exactly the previously deployed lockfile and dependency tree. No package lifecycle hook runs as root.
-if [[ ! -d "$release" ]];then
- tmp=$(mktemp -d /srv/unda/releases/accounting.XXXXXXXX)
- module=$(mktemp -d /var/tmp/unda-accounting.XXXXXXXX)
- srcgit archive "$rev" | tar -xf - -C "$module"
- tar -C "$old" --exclude='./.next' --exclude='./.env*' --exclude='./.git' -cf - . | tar -C "$tmp" -xf -
- bash "$module/apply.sh" "$tmp"
- chown -R unda:unda "$tmp"
- (
-  cd "$tmp"
-  runapp node --import tsx --test tests/accounting.test.mts
-  runapp npm run build
-  runapp mkdir -p .next/cache
- )
- chown -R root:unda "$tmp"
- chmod -R g+rX,go-w "$tmp"
- chown -R unda:unda "$tmp/.next/cache"
- mv -T "$tmp" "$release"
-else
- [[ -f "$release/.next/BUILD_ID" ]] || stop 'check staged version'
-fi
-cd "$release"
-# No credentials in argv, database dump logs, release source or environment.
-install -d -m 0700 "$vault"
-if [[ ! -e "$vault/master.cred" ]];then
- tmpkey=$(mktemp "$vault/master-XXXXXXXX")
- head -c 32 /dev/urandom | systemd-creds --name=unda-accounting --with-key=host encrypt - - >"$tmpkey"
- test -s "$tmpkey"
- mv -T "$tmpkey" "$vault/master.cred"
-fi
-[[ ! -L "$vault/master.cred" && $(stat -c '%U:%a' "$vault/master.cred") == root:600 ]] || stop 'master credential unavailable'
-install -d -m 0755 "$broker"
-install -m 0644 scripts/accounting/{broker,reader}.mjs "$broker/"
-for ext in service socket; do install -m 0644 "scripts/accounting/bank.$ext" "$units/unda-bank-v2.$ext";done
-systemctl daemon-reload
-systemctl enable --now unda-bank-v2.socket
-runapp node scripts/accounting/probe.mjs
-echo "UNDA_ACCOUNTING_CHECKPOINT $backup"
+cp -a "$broker/reader.mjs" "$backup/reader.mjs"
+find db/migrations -name '*.sql' -printf '%f\n' | LC_ALL=C sort >"$backup/expected"
+sql -c "SELECT name FROM schema_migrations ORDER BY name" | cmp -s - "$backup/expected" || stop 'unexpected migrations'
+echo "UNDA_BUILD ${rev:0:12}"
+tmp=$(mktemp -d /srv/unda/releases/build.XXXXXXXX)
+module=$(mktemp -d /var/tmp/unda-module.XXXXXXXX)
+srcgit archive "$rev" | tar -xf - -C "$module"
+cmp -s "$module/scripts/accounting/broker.mjs" "$broker/broker.mjs" || stop 'unexpected broker upgrade'
+cmp -s "$module/db/migrations/0025_accounting.sql" db/migrations/0025_accounting.sql || stop 'unexpected base schema'
+tar -C "$old" --exclude='./.next' --exclude='./.env*' --exclude='./.git' --exclude='./*.tsbuildinfo' -cf - . | tar -C "$tmp" -xf -
+for dir in src/app/accounting src/lib/accounting scripts/accounting; do cp -R "$module/$dir/." "$tmp/$dir/"; done
+cp "$module"/tests/accounting*.mts "$tmp/tests/"
+cp "$module/db/migrations/0026_ledger_accounts.sql" "$tmp/db/migrations/"
+chown -R unda:unda "$tmp"
+(
+ cd "$tmp"
+ runapp node --import tsx --test tests/accounting.test.mts
+ runapp npm run build
+ runapp mkdir -p .next/cache
+)
+chown -R root:unda "$tmp"
+chmod -R g+rX,go-w "$tmp"
+chown -R unda:unda "$tmp/.next/cache"
+# Install only the root-staged, versioned scripts into the isolated reader.
+cmp "$tmp/scripts/accounting/reader.mjs" "$module/scripts/accounting/reader.mjs"
+cmp "$tmp/db/migrations/0026_ledger_accounts.sql" "$module/db/migrations/0026_ledger_accounts.sql"
+sed "s|RELEASE|$release|g" scripts/auth/unda-accounts.service >"$backup/new-unit"
 runapp pg_dump -Fc -d unda >"$backup/before.dump"
 pg_restore -l "$backup/before.dump" >"$backup/manifest"
-grep -q 'TABLE .*auth_user' "$backup/manifest" || stop 'backup'
-find "$release/db/migrations" -name '*.sql' -printf '%f\n' | LC_ALL=C sort >"$backup/expected"
-runapp psql -X -qAt -v ON_ERROR_STOP=1 -d unda -c 'SELECT name FROM schema_migrations ORDER BY name' >"$backup/applied"
-if ! cmp -s "$backup/expected" "$backup/applied"; then
- grep -v '^0025_accounting.sql$' "$backup/expected" | cmp -s - "$backup/applied" || stop 'check previous migrations'
- runapp psql -X -v ON_ERROR_STOP=1 -d unda --single-transaction -c "SET LOCAL lock_timeout='5s'" -f db/migrations/0025_accounting.sql -c "INSERT INTO schema_migrations(name) VALUES ('0025_accounting.sql')"
-fi
-runapp psql -X -qAt -v ON_ERROR_STOP=1 -d unda -c 'SELECT name FROM schema_migrations ORDER BY name' | cmp - "$backup/expected"
-runapp node --env-file=/srv/unda/app/.env.local scripts/accounting/enrol.mjs --apply <"$previous/owner"
-sed "s|RELEASE|$release|g" scripts/auth/unda-accounts.service >"$backup/new-unit"
-rollback_on_failure(){
- local status=$?
- trap - ERR INT TERM
- restore || echo "UNDA_RESTORE_REQUIRES_CHECK"
- exit "${status:-1}"
+for tbl in ledger_rows ledger_connections ledger_notes; do grep -q "TABLE DATA .* $tbl " "$backup/manifest" || stop 'check backup'; done
+migration=0026_ledger_accounts.sql
+# This recovery path never restores an old database on top of live data.
+restore(){
+ cd "$old" || return 1
+ systemctl stop "$name" || return 1
+ local done
+ done=$(sql -c "SELECT count(*) FROM schema_migrations WHERE name='$migration'") || return 1
+ if [[ "$done" == 1 ]];then
+   sql --single-transaction -c "SET LOCAL lock_timeout='10s'" -f "$release/scripts/accounting/rollback-0026.sql" || return 1
+ fi
+ install -m 0644 "$backup/unit" "$unit" || return 1
+ install -m 0644 "$backup/reader.mjs" "$broker/reader.mjs" || return 1
+ systemctl daemon-reload || return 1
+ systemctl restart unda-bank-v2.service || return 1
+ systemctl start "$name" || return 1
+ check_live || return 1
+ echo UNDA_ACCOUNTING_V2_RESTORED
 }
-trap rollback_on_failure ERR INT TERM
+undo(){
+ trap - ERR INT TERM
+ set +e
+ echo UNDA_RESTORING
+ if restore; then
+  mv -T "$release" "$release.failed.$(date +%s)"
+ else
+  echo UNDA_CHECK_SERVICES
+ fi
+ exit 1
+}
+mv -T "$tmp" "$release"
+cd "$release"
+trap undo ERR INT TERM
+systemctl stop "$name"
+sql --single-transaction -c "SET LOCAL lock_timeout='8s'" -f "db/migrations/$migration" -c "INSERT INTO schema_migrations(name) VALUES ('$migration')"
+sql -c "SELECT connection_id FROM ledger_connections LIMIT 0; SELECT connection_id FROM ledger_rows LIMIT 0"
+install -m 0644 "$module/scripts/accounting/reader.mjs" "$broker/reader.mjs"
+systemctl restart unda-bank-v2.service
+runapp node scripts/accounting/probe.mjs
 install -m 0644 "$backup/new-unit" "$unit"
-install -m 0644 scripts/auth/accounts.conf "$site"
-nginx -t
 systemctl daemon-reload
-systemctl restart "$name"
-check_http /login 200
-systemctl reload nginx
-check_http /login 200
-check_http /register 200
-check_http /accounting 307
-code=$(curl -q -s --resolve app.unda.pro:443:127.0.0.1 --noproxy '*' --max-time 10 -H 'Origin: https://app.unda.pro' -H 'Content-Type: application/json' -H 'X-UNDA: accounting' -d '{"op":"view"}' -o /dev/null -w '%{http_code}' https://app.unda.pro/accounting/action)
-[[ $code == 401 ]]
-systemctl disable --now unda-ledger-web.socket unda-ledger-feed.socket
-systemctl stop unda-ledger-web.service
-# Move the old, personalized files and credential out of the active system. Rollback only.
-mv -T "$previous" "$backup/pilot"
-if [[ -f /etc/unda-tbc/account.cred ]]; then
- mv -T /etc/unda-tbc/account.cred "$backup/key.cred"
-fi
-touch "$backup/complete"
+systemctl start "$name"
+check_live
 trap - ERR INT TERM
-echo "UNDA_ACCOUNTING_V2_READY ${rev:0:12}"
+echo "UNDA_ACCOUNTING_V21_READY ${rev:0:12}"

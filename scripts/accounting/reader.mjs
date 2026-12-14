@@ -8,6 +8,29 @@ const requireThat=(ok,code='format')=>{if(!ok)throw new Refusal(code)}
 const compact=v=>String(v??'').replace(/[\u0000-\u001f\u007f]/g,' ').trim()
 const mask=v=>compact(v).replace(/GE\d{2}[A-Z]{2}\d{16}|\d{9,}/gi,'••••').slice(0,450)
 const clean=v=>compact(v).toUpperCase().replace(/\s/g,'')
+// Preserve every digit, bank code and checksum. Only accept a complete Georgian IBAN.
+const plain=v=>clean(v).replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g,'')
+const geAccount=v=>{
+ const value=plain(v)
+ const normalized=value.replace(/^IBAN:?/,'').replace(/[-‐‑–—]/gu,'')
+ const match=/^(?:GEL[:/]?)?(GE\d{2}[A-Z]{2}\d{16})(?:[./:]?GEL|\(GEL\))?$/.exec(normalized)
+ return match?match[1]:value
+}
+function checkBogEntry(row,iban){
+ const raw=plain(row.entryaccountnumber)
+ requireThat(raw,'statement_missing')
+ const full=geAccount(raw)
+ if(full!==iban){
+  if(/^GE\d{2}[A-Z]{2}\d{16}$/.test(full))throw new Refusal('statement_iban')
+  if(raw.startsWith(iban)&&/^[.:/-]?[A-Z]{3}$/.test(raw.slice(22)))throw new Refusal('statement_currency')
+  if(/[*•]/.test(raw))throw new Refusal('statement_masked')
+  if(/^(BG)?\d+(GEL)?$/.test(raw))throw new Refusal('statement_local')
+  throw new Refusal('statement_shape')
+ }
+ for(const code of [row.entrycurrency,row.entrycurrencycode]){
+  if(code!=null&&code!=='')requireThat(['GEL','981'].includes(plain(code)),'statement_currency')
+ }
+}
 const hash=v=>createHash('sha256').update(v).digest('hex')
 function tetri(v){
   requireThat(['string','number'].includes(typeof v)&&/^-?\d{1,12}(?:\.\d{1,2}0*)?$/.test(String(v)))
@@ -15,9 +38,10 @@ function tetri(v){
   return (Number(whole)*100+Number(frac.padEnd(2,'0').slice(0,2)))*(Number(v)<0?-1:1)
 }
 function verified(bank,raw){
-  const iban=clean(raw?.iban),id=raw?.id,secret=raw?.secret
-  requireThat(/^GE\d{2}(?:TB|BG)\d{16}$/.test(iban)&&iban.slice(4,6)===(bank==='TBC'?'TB':'BG')&&
-    BigInt((iban.slice(4)+iban.slice(0,4)).replace(/[A-Z]/g,c=>String(c.charCodeAt(0)-55)))%97n===1n,'iban')
+  const iban=geAccount(raw?.iban),id=raw?.id,secret=raw?.secret
+  requireThat(/^GE\d{2}[A-Z]{2}\d{16}$/.test(iban),'iban')
+  requireThat(iban.slice(4,6)===(bank==='TBC'?'TB':'BG'),'iban_bank')
+  requireThat(BigInt((iban.slice(4)+iban.slice(0,4)).replace(/[A-Z]/g,c=>String(c.charCodeAt(0)-55)))%97n===1n,'iban_checksum')
   requireThat([id,secret].every(v=>typeof v==='string'&&/^[!-~]{1,2048}$/.test(v))&&!id.includes(':'),'credentials')
   return {iban,id,secret}
 }
@@ -44,11 +68,20 @@ const TBC='https://api.tbcbank.ge', BOG='https://api.businessonline.ge/api',AUTH
 const lower=v=>Object.fromEntries(Object.entries(v??{}).map(([k,value])=>[k.toLowerCase(),value]))
 const validId=v=>typeof v==='string'?v.trim().length>0&&v.length<180:Number.isSafeInteger(v)
 async function readJson(fetcher,url,authorization,body){
+  const stage=body?'auth':url.includes('/api/accounts/')||url.includes('/balances/')?'balance':'statement'
+  try{return await readResponse(fetcher,url,authorization,body)}
+  catch(e){
+    // Only predefined codes cross the broker boundary. No error text, bank payload, headers, token or URL.
+    if(e instanceof Refusal)throw new Refusal(stage+'_'+e.message,e.retry)
+    throw new Refusal(stage+(e instanceof SyntaxError?'_json':'_network'))
+  }
+}
+async function readResponse(fetcher,url,authorization,body){
   const res=await fetcher(url,{method:body?'POST':'GET',redirect:'error',cache:'no-store',
     headers:{Accept:'application/json',Authorization:authorization,...(body?{'Content-Type':'application/x-www-form-urlencoded'}:{})},
     body:body||undefined,signal:AbortSignal.timeout(20000)})
   if(res.status===429)throw new Refusal('rate',Math.max(61,Math.min(3600,Number(res.headers.get('retry-after'))||61)))
-  requireThat(res.status===200,[400,401,403].includes(res.status)?'permission':'provider')
+  requireThat(res.status===200,Number.isInteger(res.status)?'http'+res.status:'provider')
   const chunks=[];let n=0
   for await(const block of res.body){n+=block.length;requireThat(n<=8e6,'limit');chunks.push(block)}
   // Large entry IDs must not be silently rounded by JSON.parse.
@@ -59,14 +92,19 @@ export async function fetchAccount(req,master,fetcher=fetch,now=new Date(),pace=
   const {company,bank}=req
   requireThat(/^[a-f0-9-]{36}$/.test(company)&&['TBC','BOG'].includes(bank)&&master.length===32)
   const ctx='unda:v2:'+company+':'+bank
-  const creds=verified(bank,req.sealed?open(master,ctx,req.sealed):req.credentials)
+  const stored=req.sealed?open(master,ctx,req.sealed):null
+  if(req.newIban!==undefined)requireThat(bank==='BOG'&&stored&&typeof req.newIban==='string','credentials')
+  const creds=verified(bank,stored?{...stored,iban:req.newIban??stored.iban}:req.credentials)
   const {iban,id,secret}=creds,tbc=bank==='TBC'
-  const account=v=>v?createHmac('sha256',master).update('account:'+company+':'+clean(v)).digest('hex'):''
+  const account=v=>v?createHmac('sha256',master).update('account:'+company+':'+geAccount(v)).digest('hex'):''
+  if(stored)requireThat(!req.storedAccount||req.storedAccount===account(stored.iban),'locked')
+  if(req.target)requireThat(req.target===account(iban),'different')
+  if(req.existing?.includes(account(iban)))throw new Refusal('duplicate')
   const {from,to}=interval(now)
   const params=new URLSearchParams({grant_type:'client_credentials',...(tbc?{scope:'bab_accounts'}:{client_id:id,client_secret:secret})})
   const token=await readJson(fetcher,tbc?TBC+'/oauth/token':AUTH,'Basic '+Buffer.from(id+':'+secret).toString('base64'),params)
   requireThat(typeof token.access_token==='string'&&/^[!-~]{1,32768}$/.test(token.access_token)&&
-    (!token.token_type||String(token.token_type).toLowerCase()==='bearer'),'permission')
+    (!token.token_type||String(token.token_type).toLowerCase()==='bearer'),'auth_token')
   if(tbc)requireThat(token.scope?.trim()==='bab_accounts','scope')
   const get=path=>readJson(fetcher,(tbc?TBC:BOG)+path,'Bearer '+token.access_token)
   const rows=[],seen=new Set()
@@ -102,12 +140,12 @@ export async function fetchAccount(req,master,fetcher=fetch,now=new Date(),pace=
     const total=result.totalcount,statement=result.id
     requireThat(Number.isInteger(total)&&total>=0&&total<=20000,'incomplete')
     for(;;){
-      if(total===0&&result.records===null)result.records=[]
+      if(total===0&&result.records==null)result.records=[]
       requireThat(result.totalcount===total&&Array.isArray(result.records)&&
         (result.count==null||result.count===result.records.length),'incomplete')
       for(const record of result.records){
         const r=lower(record)
-        requireThat(clean(r.entryaccountnumber)===iban&&(!r.entrycurrency||r.entrycurrency==='GEL'),'account')
+        checkBogEntry(r,iban)
         const debit=tetri(r.entryamountdebit??0),credit=tetri(r.entryamountcredit??0)
         requireThat(debit>=0&&credit>=0&&((debit>0)!==(credit>0)))
         const p=lower(debit?r.beneficiarydetails:r.senderdetails),other=p.accountnumber
@@ -123,6 +161,7 @@ export async function fetchAccount(req,master,fetcher=fetch,now=new Date(),pace=
   }
   const balance=await get(tbc?'/bab/v1/accounts/'+iban+'/balances/GEL':'/accounts/'+iban+'/GEL')
   if(tbc)requireThat(balance.currency==='GEL','account')
-  const available=tetri(lower(balance).availablebalance)
-  return {sealed:req.sealed||seal(master,ctx,creds),account:account(iban),tail:iban.slice(-4),available,from,to,rows}
+  let available
+  try{available=tetri(lower(balance).availablebalance)}catch{throw new Refusal('balance_format')}
+  return {sealed:stored&&req.newIban===undefined?req.sealed:seal(master,ctx,creds),account:account(iban),tail:iban.slice(-4),available,from,to,rows}
 }

@@ -11,5 +11,5 @@ for path in src/app/accounting src/lib/accounting scripts/accounting;do
   mkdir -p "$path"
   cp -R "$src/$path/." "$path/"
 done
-cp "$src"/db/migrations/0025_accounting.sql db/migrations/
+cp "$src"/db/migrations/{0025_accounting,0026_ledger_accounts}.sql db/migrations/
 cp "$src"/tests/accounting*.mts tests/

@@ -3,8 +3,8 @@ export const names={TBC:'თიბისი',BOG:'საქართველო
 export const categories={pay:'ხელფასი',tax:'გადასახადი',pension:'საპენსიო',foreign:'უცხოური სერვისი',
   fee:'საკომისიო',expense:'სხვა ხარჯი',income:'შემოსავალი',other:'სხვა ჩარიცხვა',transfer:'შიდა გადატანა',review:'გასარჩევი'}
 export type Category=keyof typeof categories
-export type Row={bank:Bank;ref:string;fp:string;day:string;amount:number;authorized:boolean;memo:string;partner:string;other:string;kind:number|null;foreign:boolean}
-export type Account={bank:Bank;account:string;tail:string;available:number;connected:boolean;at:string;from:string;to:string;error:string|null;retry:string|null}
+export type Row={connection:string;bank:Bank;ref:string;fp:string;day:string;amount:number;authorized:boolean;memo:string;partner:string;other:string;kind:number|null;foreign:boolean}
+export type Account={connection:string;bank:Bank;account:string;tail:string;available:number;connected:boolean;at:string;from:string;to:string;error:string|null;retry:string|null}
 export const states={ask:'დასაზუსტებელია',todo:'შესასრულებელია',check:'მოწმდება',urgent:'გადაუდებელია',done:'მოგვარებულია'}
 export type State=keyof typeof states
 export type Decision={state:State;category?:Category;period?:string;remember?:string;manual?:boolean}
@@ -74,11 +74,11 @@ export function analyse(rows:Row[],accounts:Account[],notes:Note[],today:string,
   if(item.state==='todo'&&/სასწრაფო|ვადაგასული/.test(latest?.answer||''))item.state='urgent'
   cases.push({...item,history:log.map(n=>({...n,decision:{state:n.decision.state}}))})
  }
- const ids=new Map(accounts.map(a=>[a.bank,a.account]))
+ const ids=new Map(accounts.map(a=>[a.connection,a.account]))
  const own=new Set(ids.values()),pairs=new Map<string,Row[]>()
  for(const r of rows){
-  if(r.authorized&&r.other&&own.has(r.other)&&r.other!==ids.get(r.bank)){
-   const k=transferKey(r,ids.get(r.bank)!)
+  if(r.authorized&&r.other&&own.has(r.other)&&r.other!==ids.get(r.connection)){
+   const k=transferKey(r,ids.get(r.connection)!)
    if(!pairs.has(k))pairs.set(k,[])
    pairs.get(k)!.push(r)
   }
@@ -94,11 +94,11 @@ export function analyse(rows:Row[],accounts:Account[],notes:Note[],today:string,
   if(!r.authorized){
    why='ავტორიზაციის მოლოდინშია'
    make({...base,key:'wait:'+ref,subject:'ოპერაცია ჯერ არ დასრულებულა',reason:why,state:'check',kind:'waiting',question:'განახლებისას სტატუსს ბანკთან შევადარებ.'})
-  }else if((r.other&&own.has(r.other)&&r.other!==ids.get(r.bank))||r.kind===1){
-   const group=pairs.get(transferKey(r,ids.get(r.bank)!))??[]
-   const match=group.length===2?group.find(b=>b.amount===-r.amount&&b.bank!==r.bank):null
+  }else if((r.other&&own.has(r.other)&&r.other!==ids.get(r.connection))||r.kind===1){
+   const group=pairs.get(transferKey(r,ids.get(r.connection)!))??[]
+   const match=group.length===2?group.find(b=>b.amount===-r.amount&&b.connection!==r.connection):null
    category='transfer';paired=match?.ref??null
-   why=match?'ორივე ბანკში ემთხვევა ანგარიშები, თანხა და თარიღი':'საკუთარ ანგარიშებს შორის მოძრაობა გადასამოწმებელია'
+   why=match?'ორივე ჩანაწერში ემთხვევა ანგარიშები, თანხა და თარიღი':'საკუთარ ანგარიშებს შორის მოძრაობა გადასამოწმებელია'
    if(!match)make({...base,key:'pair:'+ref,subject:'მეორე ჩანაწერი ვერ დადასტურდა',reason:why,state:'check',kind:'transfer',question:'შეამოწმე მეორე ანგარიში. დამთხვევას განახლებისას გადავხედავ.'})
   }else{
    const auto=tag(t)
@@ -109,7 +109,7 @@ export function analyse(rows:Row[],accounts:Account[],notes:Note[],today:string,
    else if(rule){category=rule;why='მომწოდებლის შენახული წესით'}
    else if(r.amount>0){category=auto==='other'?'other':'income';why='შემოსული თანხა, დანიშნულება გადაამოწმე'}
   }
-  entries.push({ref,fp,day,bank:r.bank,amount:r.amount,authorized:r.authorized,partner:r.partner,memo:r.memo,category,why,paired})
+  entries.push({ref,fp,day,connection:r.connection,bank:r.bank,amount:r.amount,authorized:r.authorized,partner:r.partner,memo:r.memo,category,why,paired})
   if(!r.authorized)continue
   if(category==='review'||previous||category==='income'&&!manual&&!rule&&!/ინვოის|გაყიდვ|invoice|მომსახურების/.test(t)){
    if(category!=='transfer')make({...base,key:'type:'+ref,kind:'type',subject:r.amount>0?'რისთვის ჩაირიცხა თანხა?':'რა ხარჯია?',reason:r.memo||r.partner||why,state:'ask',question:'მომწერე დანიშნულება ან აირჩიე კატეგორია.'})
