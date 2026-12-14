@@ -38,7 +38,7 @@ export async function loadBook(db:DB,g:Grant){
    ...book}
  return {view,rows}
 }
-type Snapshot={sealed:string;account:string;tail:string;available:number;from:string;to:string;rows:Row[]}
+type Snapshot={sealed:string;account:string;tail:string;available:number;from:string;to:string;requestedTo?:string;rows:Row[]}
 type Failure={error:string;retry:number}
 async function read(input:object):Promise<Snapshot|Failure>{
  return new Promise((resolve)=>{
@@ -53,7 +53,13 @@ async function read(input:object):Promise<Snapshot|Failure>{
  })
 }
 async function writeSnapshot(db:PoolClient,c:string,bank:Bank,connection:string,data:Snapshot){
- check(Array.isArray(data.rows)&&data.rows.length<=20000&&Number.isSafeInteger(data.available)&&data.to===today(),'incomplete')
+ const day=today()
+ const previous=new Date(Date.parse(day)-86400000).toISOString().slice(0,10)
+ const closed=bank==='BOG'&&data.requestedTo===day&&data.to===previous
+ check((data.to===day&&data.requestedTo===undefined)||closed,'incomplete')
+ check(Array.isArray(data.rows)&&data.rows.length<=20000&&Number.isSafeInteger(data.available)&&
+   /^\d{4}-\d{2}-\d{2}$/.test(data.from)&&data.from<=data.to&&
+   data.rows.every(r=>/^\d{4}-\d{2}-\d{2}$/.test(r.day)&&r.day>=data.from&&r.day<=data.to),'incomplete')
  await db.query(`INSERT INTO ledger_connections (company_id,bank,account_hash,tail,sealed,available,synced_at,date_from,date_to,connection_id,retry_at)
   VALUES ($1,$2,$3,$4,$5,$6,now(),$7,$8,$10,clock_timestamp()+$9::int*interval '1 second') ON CONFLICT(company_id,bank,connection_id)
   DO UPDATE SET sealed=excluded.sealed,available=excluded.available,synced_at=clock_timestamp(),date_from=excluded.date_from,
@@ -67,7 +73,8 @@ async function writeSnapshot(db:PoolClient,c:string,bank:Bank,connection:string,
    ON CONFLICT(company_id,bank,ref) DO UPDATE SET booked=excluded.booked,amount=excluded.amount,authorized=excluded.authorized,
    memo=excluded.memo,partner=excluded.partner,other_hash=excluded.other_hash,kind=excluded.kind,
    foreign_hint=excluded.foreign_hint,fingerprint=excluded.fingerprint,present=true
-   WHERE ledger_rows.connection_id=excluded.connection_id RETURNING 1`,[c,bank,JSON.stringify(batch),connection])
+   WHERE ledger_rows.connection_id=excluded.connection_id AND (NOT $5::boolean OR ledger_rows.booked BETWEEN $6::date AND $7::date)
+   RETURNING 1`,[c,bank,JSON.stringify(batch),connection,closed,data.from,data.to])
   check(result.rows.length===batch.length,'incomplete')
  }
 }

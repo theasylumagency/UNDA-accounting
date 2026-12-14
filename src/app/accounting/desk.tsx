@@ -41,6 +41,7 @@ const summaryIssue:Record<string,[string,string]>={
  shape:['22','ბანკის შეჯამებაში ანგარიშის ნომრის ფორმატი ვერ ამოვიცანი.'],
  short:['23','შეჯამებაში ნომერი შემოკლებულია. ანგარიშის დასადასტურებლად სრული ნომერია საჭირო.'],
  decorated:['24','შეჯამებაში IBAN-ს დამატებითი აღნიშვნა ახლავს. მისი მნიშვნელობა გადასამოწმებელია.'],
+ qualifier:['26','შეჯამებაში IBAN ემთხვევა, მაგრამ ლარის აღნიშვნას 981-ისგან განსხვავებული რიცხვი ახლავს. ბანკს ჰკითხე, რას აღნიშნავს ეს რიცხვი ამონაწერის შეჯამების ველში GlobalSummary.AccountNumber.'],
  posting:['25','შეჯამებაში მითითებული IBAN ემთხვევა ერთ-ერთი გატარების განსხვავებულ ნომერს. სთხოვე ბანკს, გადაამოწმოს GlobalSummary.AccountNumber.']
 }
 const checks:Record<string,string>={C:'ვალუტა',P:'პერიოდი',T:'ჯამები',D:'დღიური მონაცემები'}
@@ -156,6 +157,10 @@ export function Desk({company,companies}:{company:string;companies:{id:string;na
    const a=view.accounts.find(x=>x.connection===key)
    return a?a.bank+' ••'+a.tail+(view.accounts.some(b=>b.connection!==key&&b.bank===a.bank&&b.tail===a.tail)?' · '+key.slice(0,5):''):''
  }
+ const earlier=connected.filter(a=>a.bank==='BOG'&&a.to<view.today&&(!accountFilter||tab!==2||accountFilter===a.connection))
+ const coverage=earlier.length>0&&(period==='all'||period===start)&&<p role="note">
+   {earlier.map(a=>labelFor(a.connection)+' · ამონაწერი '+a.to+'-ის ჩათვლით.').join(' ')} დღევანდელი ოპერაციები ამ ამონაწერში არ შედის. ნაშთი ცალკე ახლდება.
+ </p>
  const cards=<div className="ac-banks">{banks.map(bank=>{
    const linked=view.accounts.filter(x=>x.bank===bank)
    return <article className="ac-panel" key={bank}>
@@ -164,7 +169,8 @@ export function Desk({company,companies}:{company:string;companies:{id:string;na
     {linked.map(a=><section className="ac-connection" key={a.connection}>
      <div className="ac-row"><b>{labelFor(a.connection)}</b><small>{a.connected?'მიბმულია':'გათიშულია'}</small></div>
      <strong className="ac-value">{a.connected?gel(a.available):'კავშირი გამორთულია'}</strong>
-     <p>{dateTime(a.at)}<br/>{a.from} — {a.to}</p>
+     <p>{a.connected?'ნაშთი განახლდა':'ბოლო განახლება'} · {dateTime(a.at)}<br/>ამონაწერი · {a.from} — {a.to}</p>
+     {bank==='BOG'&&a.connected&&a.to<view.today&&<small>ბოლო ამონაწერში დღევანდელი ოპერაციები არ შედის.</small>}
      {a.error&&<p role="alert">ძველი ნაშთი · {fail(a.error)}</p>}
      {owner&&<div className="ac-tools">
       {a.connected&&<Refresh retry={a.retry} busy={busy} start={()=>run({op:'sync',bank,connection:a.connection})}/>}
@@ -193,6 +199,7 @@ export function Desk({company,companies}:{company:string;companies:{id:string;na
   {notice&&<p role="alert" className="ac-alert">{notice}</p>}
   {tab===0&&(!view.accounts.length?<><div className="ac-welcome"><h2>რომელი ბანკით დავიწყოთ?</h2><p>პირველი კავშირისას წავიკითხავ წინა და მიმდინარე თვის ამონაწერს. შემდეგ შევადარებ ყველა დამატებული ანგარიშის ოპერაციებს.</p></div>{cards}</>:<>
     <div className="ac-line ac-top"><h2>ანგარიშები</h2>{picker}</div>
+    {coverage}
     <div className="ac-stats">
      <button onClick={()=>click(3)}><span>ბოლო ნაშთი · {connected.length} ანგარიში</span><b>{connected.length?gel(total):'—'}</b><small>{connected.map(a=>labelFor(a.connection)+' · '+dateTime(a.at)+(a.error?' · ძველი':'')).join(' / ')}</small></button>
      <div><span>ჩარიცხვები</span><b>{gel(incoming)}</b><small>შიდა გადატანების გარეშე</small></div>
@@ -203,6 +210,7 @@ export function Desk({company,companies}:{company:string;companies:{id:string;na
   </>)}
   {tab===1&&<section className="ac-panel"><div className="ac-row"><h2>საკითხები</h2><select value={state} aria-label="საკითხის სტატუსი" onChange={e=>byState(e.target.value)}><option value="open">ყველა ღია</option>{Object.entries(states).map(([k,v])=><option key={k} value={k}>{v}</option>)}<option value="all">სრული ისტორია</option></select></div>{issues(list.slice(0,more))}{list.length>more&&<button className="ac-sub" onClick={()=>limit(more+60)}>მეტის ჩვენება</button>}</section>}
   {tab===2&&<section className="ac-panel"><div className="ac-row"><h2>ოპერაციები · {results.length}</h2>{picker}</div>
+   {coverage}
    {view.accounts.length>1&&<select aria-label="ანგარიში" value={accountFilter} onChange={e=>{filterAccount(e.target.value);limit(60)}}><option value="">ყველა ანგარიში</option>{view.accounts.map(a=><option key={a.connection} value={a.connection}>{labelFor(a.connection)}</option>)}</select>}
    <input aria-label="ძიება" placeholder="მოძებნე პარტნიორი, თანხა ან კატეგორია" value={query} onChange={e=>filter(e.target.value)}/>
    {results.slice(0,more).map(e=><button key={e.ref} className="ac-line" disabled={e.category==='transfer'||!e.authorized} onClick={()=>select('type:'+e.ref)}>

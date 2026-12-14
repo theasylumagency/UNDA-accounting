@@ -153,6 +153,13 @@ function summaryAccount(value,iban,postings){
   const raw=plain(value)
   if(!raw)return 'missing'
   if(/[*•…]/u.test(raw))return 'masked'
+  // AEXGUNU describes categories only. Require an exact full account, an
+  // explicit GEL label and the actual numeric GEL code in matched brackets.
+  // Never use the diagnostic pattern itself as an account match.
+  if(raw.startsWith(iban)){
+    const tag=/^(?:gel|ლარი|₾)(?:\((\d+)\)|\[(\d+)\]|\{(\d+)\}|（(\d+)）)$/u.exec(raw.slice(iban.length).toLowerCase())
+    if(tag)return tag.slice(1).find(Boolean)==='981'?'':'qualifier'
+  }
   const number=raw.replace(/^(?:GEL[.:/_-]?|981[.:/_-])/,'')
     .replace(/(?:[.:/_-]?GEL|[.:/_-]981|\((?:GEL|981)\))$/,'')
   const full=number.replace(/^IBAN:?/,'').replace(/[-‐‑–—]/gu,'')
@@ -215,7 +222,14 @@ function reconcileBog(payload,iban,from,to,rows,kinds,postings){
   if(accountIssue)failures.push(accountIssue)
   if(!global.currency&&!accountIssue)failures.push('missing')
   else if(!['string','number'].includes(typeof global.currency)||!isGel(global.currency))failures.push('currency')
-  if(bogDay(global.periodstartdate)!==from||bogDay(global.periodenddate)!==to)failures.push('period')
+  // A request ending today can return a statement through the last closed
+  // Tbilisi day. Only certify the shorter window if the entire response fits.
+  // Do not filter out rows, fill a gap, or mark the requested day as imported.
+  const end=bogDay(global.periodenddate)
+  const yesterday=new Date(Date.parse(to)-86400000).toISOString().slice(0,10)
+  const closed=end===yesterday&&end>=from&&rows.every(r=>r.day<=end)&&
+    Array.isArray(summary.dailysummaries)&&summary.dailysummaries.every(d=>bogDay(lower(d).date)<=end)
+  if(bogDay(global.periodstartdate)!==from||!(end===to||closed))failures.push('period')
   const atDay=new Map()
   const empty=()=>({credit:0n,debit:0n,count:0})
   const total=empty()
@@ -254,6 +268,7 @@ function reconcileBog(payload,iban,from,to,rows,kinds,postings){
     const dateHint=failures.includes('period')&&global.accountnumber?'~'+periodCode(global,from,to,active,dates):''
     throw new Refusal('bog_'+failures[0]+'_'+hint+extra+accountHint+dateHint)
   }
+  return end
 }
 // One bank reader process serves every web worker and tab. Never retain identifiers,
 // credentials or statement content here. Only keyed digests and expiry times.
@@ -299,6 +314,7 @@ export async function fetchAccount(req,master,fetcher=fetch,now=new Date(),pace=
   }
   async function load(){
     const {from,to}=interval(now)
+    let coveredThrough=to
     const params=new URLSearchParams({grant_type:'client_credentials',...(tbc?{scope:'bab_accounts'}:{client_id:id,client_secret:secret})})
     const token=await readJson(fetcher,tbc?TBC+'/oauth/token':AUTH,'Basic '+Buffer.from(id+':'+secret).toString('base64'),params)
     requireThat(typeof token.access_token==='string'&&/^[!-~]{1,32768}$/.test(token.access_token)&&
@@ -372,13 +388,14 @@ export async function fetchAccount(req,master,fetcher=fetch,now=new Date(),pace=
         await pace(275)
         limit.block(key,65)
         const summary=await get('/v2/statement/summary/'+iban+'/GEL/'+from+'/'+to)
-        reconcileBog(summary,iban,from,to,rows,kinds,postings)
+        coveredThrough=reconcileBog(summary,iban,from,to,rows,kinds,postings)
       }
     }
     const balance=await get(tbc?'/bab/v1/accounts/'+iban+'/balances/GEL':'/accounts/'+iban+'/GEL')
     if(tbc)requireThat(balance.currency==='GEL','account')
     let available
     try{available=tetri(lower(balance).availablebalance)}catch{throw new Refusal('balance_format')}
-    return {sealed:stored&&req.newIban===undefined?req.sealed:seal(master,ctx,creds),account:account(iban),tail:iban.slice(-4),available,from,to,rows}
+    return {sealed:stored&&req.newIban===undefined?req.sealed:seal(master,ctx,creds),account:account(iban),tail:iban.slice(-4),
+      available,from,to:coveredThrough,...(coveredThrough!==to?{requestedTo:to}:{}),rows}
   }
 }

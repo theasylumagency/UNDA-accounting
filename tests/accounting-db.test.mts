@@ -88,6 +88,24 @@ test('Postgres: membership, isolation, atomic imports, refresh, replies, revoke'
  const refresh=await action(pool,user,{company,op:'sync',bank:'BOG',connection:b.connection},async()=>({...add('2'),rows:[]}))
  assert.deepEqual(refresh.view!.entries.map(e=>e.ref).sort(),['1','bog1'])
  assert.equal(refresh.view!.entries.find(e=>e.ref==='bog1')!.connection,a.connection)
+ // A closed statement must not delete or move an already imported current-day row.
+ const previous=new Date(Date.parse(day)-86400000).toISOString().slice(0,10)
+ const closed={...add('1'),from:previous,to:previous,requestedTo:day,
+   rows:[{...add('1').rows[0]!,ref:'prior',day:previous}]}
+ const sync={company,op:'sync',bank:'BOG',connection:a.connection}
+ await reset()
+ await assert.rejects(action(pool,user,sync,async()=>({...closed,requestedTo:previous})),/incomplete/)
+ await assert.rejects(action(pool,user,sync,async()=>({...closed,rows:add('1').rows})),/incomplete/)
+ await assert.rejects(action(pool,user,sync,async()=>({...closed,rows:[{...closed.rows[0]!,ref:'bog1'}]})),/incomplete/)
+ await assert.rejects(action(pool,user,{...inp,connection},async()=>({...closed,account:snapshot.account})),/incomplete/)
+ const covered=(await action(pool,user,sync,async()=>closed)).view!
+ assert.equal(covered.accounts.find(x=>x.connection===a.connection)?.to,previous)
+ assert.equal(covered.entries.find(x=>x.ref==='bog1')?.day,day)
+ assert.equal(covered.entries.find(x=>x.ref==='prior')?.day,previous)
+ await reset()
+ const updated=(await action(pool,user,sync,async()=>({...add('1'),from:previous,rows:[...closed.rows,...add('1').rows]}))).view!
+ assert.equal(updated.accounts.find(x=>x.connection===a.connection)?.to,day)
+ assert.deepEqual(updated.entries.map(x=>x.ref).sort(),['1','bog1','prior'])
  const disconnected=await action(pool,user,{op:'disconnect',bank:'BOG',company,connection:a.connection,confirm:true})
  assert.deepEqual(disconnected.view!.accounts.filter(x=>x.connected).map(x=>x.connection),[b.connection])
  await db.exec('UPDATE ledger_members SET enabled=false')

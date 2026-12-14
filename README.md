@@ -27,9 +27,9 @@ npm run build
 
 The database test runs in an empty, in-memory PostgreSQL environment. The bank tests use invented inputs and simulated responses. They never connect to a bank. No credentials are needed to run them.
 
-## Production upgrade from v2.4
+## Production upgrade from v2.5
 
-This release upgrades commit `cf7a49cbf8678c21b6328e13019db07f15ed7dbb`. Run `sudo bash deploy.sh` only from the pinned checkout on that installation. The installer checks the current service, stages the build, runs simulated tests and keeps the old unit and reader for automatic rollback. There is no schema or master key change. The final marker is `UNDA_ACCOUNTING_V25_READY`. Reload an existing tab to use the new form.
+This release upgrades commit `7c853b6b36249e16bb3e7db95c4cb9130052e841`. Run `sudo bash deploy.sh` only from the pinned checkout on that installation. The installer checks the current service, stages the build, runs simulated tests and keeps the old unit and reader for automatic rollback. There is no schema or master key change. The final marker is `UNDA_ACCOUNTING_V26_READY`. Reload an existing tab to use the new form.
 
 The reader reserves each BOG GEL statement for 65 seconds, including unsuccessful initial imports. A longer provider Retry-After extends this deadline. The first-link guard is held in the isolated reader's memory, keyed by company-scoped account digest. It is shared by all tabs and resets if the reader restarts. Existing connections also keep their refresh deadline in the database. Pagination completes within a reservation. The form counts down and clears the secret. No automatic resubmission occurs.
 
@@ -47,7 +47,11 @@ Reconciliation failures indicate a different full summary IBAN (BG-11), missing 
 
 The first suffix describes the differing entries. P is an exact pair, I an invalid checksum, R a reversed side, O only the selected side matches, X a different own-side account, C only the opposite side matches, N insufficient information and M multiple patterns. Only a P result can pass all checks. When multiple checks fail, the optional second suffix lists additional failures for currency (C), period (P), totals (T) or daily data (D). A missing posting account (BG-03), masked value (BG-04), local number (BG-05), unrecognized format (BG-06) or currency conflict (BG-02) stops the import. Share only the diagnostic code. No raw response data is needed.
 
-Version 2.5 accepts known IBAN, GEL and Georgian lari labels around the exact requested IBAN. Extra digits, other currencies, a second account and arbitrary text remain blocked. A bare date or unzoned timestamp is local to Georgia. An explicit UTC offset is converted to Tbilisi time for the entry, daily summary and reporting period. Both period boundaries must still match. The first and last transaction dates cannot replace them.
+The reader accepts known IBAN, GEL and Georgian lari labels around the exact requested IBAN. In v2.6 an explicit GEL label immediately after the complete requested IBAN may also be followed by the [GEL numeric currency code 981](https://matsne.gov.ge/ka/document/download/1445196/30/ge/pdf#page=75) in paired brackets. A different bracketed number produces BG-26. This is a recognition rule, not a claim about BOG's live field format. The diagnostic AEXGUNU alone cannot distinguish these values. The separate currency field, parties, daily counts, daily amounts and total amounts must still agree.
+
+The [summary](https://api.bog.ge/docs/bonline/statement/summaryV2) reports its period separately from the first and last transactions. A bare date or unzoned timestamp is local to Georgia. An explicit UTC offset is converted to Tbilisi time for the entry, daily summary and reporting period. The start must match. When a request ending today returns a summary through yesterday, the reader can certify only that shorter interval. Every posting and every daily record must fall within it. It never truncates the response to force a match. Any other date discrepancy still stops the read.
+
+The database distinguishes the requested date from the covered date, checks for a Tbilisi day change before writing, and replaces rows only inside the covered period. An existing entry outside that interval cannot be moved by a colliding reference. The dashboard shows the statement cutoff separately from the available balance timestamp. No separate current-day activity feed is mixed into this ledger.
 
 Two optional diagnostic groups describe the failed comparisons without returning bank values.
 
@@ -58,7 +62,7 @@ Subsequent Social deployments must include this module and its proxy routes. An 
 
 ## Operational boundaries
 
-- Multiple GEL accounts per bank per company are supported. The initial sync covers the previous full calendar month through today in Tbilisi. Opening the page refreshes eligible connections older than 90 seconds. There is also a manual refresh. No background polling while the app is closed.
+- Multiple GEL accounts per bank per company are supported. The initial sync requests the previous full calendar month through today in Tbilisi. The confirmed BOG period can end yesterday. Opening the page refreshes eligible connections older than 90 seconds. There is also a manual refresh. No background polling while the app is closed.
 - Use the existing account card to rotate its credential only after a complete successful read. Disconnecting removes the current credential and balance and keeps historical entries. Revocation at the bank is independent.
 - No transfer routes or automatic signing. TBC requests only `bab_accounts`. Use a read-only BOG client. Incomplete pages, duplicate IDs and bank failures do not replace an earlier snapshot.
 - Matching uses bank references and hashed reciprocal accounts, amounts, dates and direction. Ambiguous transfers need review. Categories and issue responses use deterministic Georgian rules, explicit user decisions and optional counterparty rules. They are not evidence of a tax filing. Payroll and reverse VAT are planning tools. There is no RS.ge submission, payment or declaration lookup.

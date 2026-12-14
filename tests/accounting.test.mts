@@ -198,7 +198,7 @@ test('BOG a parsing failure also consumes a statement slot and does not mask its
  assert.equal(requests,2)
 })
 
-function bogReconciliation(){
+function bogReconciliation(asOf=date){
  const mine=iban('BG','1'),partner=iban('TB','2'),third=iban('BG','3')
  const req={company,bank:'BOG',credentials:{iban:mine,id:'fixture',secret:'fake'}}
  const firstDay='2026-11-05'
@@ -216,15 +216,68 @@ function bogReconciliation(){
   requests.push(url)
   if(url.endsWith('/token'))return Response.json({access_token:'fixture'})
   if(url.includes('/statement/summary/')){
-   assert.ok(url.endsWith('/summary/'+mine+'/GEL/2026-11-01/'+today))
+   assert.ok(url.endsWith('/summary/'+mine+'/GEL/2026-11-01/'+interval(asOf).to))
    if(status!==200)return new Response('confidential',{status,headers:{'Retry-After':'132'}})
    return Response.json({globalSummary,dailySummaries})
   }
   if(url.includes('/accounts/'))return Response.json({availableBalance:'0.17'})
   return Response.json({id:91,count:1,totalCount:2,records:[records[url.endsWith('/91/2')?1:0]]})
- },date,async()=>{},createStatementLimit(()=>0))
+ },asOf,async()=>{},createStatementLimit(()=>0))
  return {read,globalSummary,dailySummaries,records,requests,partner,mine,third}
 }
+test('BOG: exact GEL (981) and a fully reconciled previous-day cutoff retain the actual coverage',async()=>{
+ // First instant of the next Tbilisi day. Earlier versions reported
+ // BG-24-P-P-AEXGUNU-DMPUS for this synthetic response.
+ const x=bogReconciliation(new Date('2026-12-13T20:00:00Z'))
+ for(const suffix of [' GEL (981)','GEL[981]',' GEL {981}','₾(981)','ლარი (981)','GEL（981）']){
+  x.requests.length=0
+  x.globalSummary.accountNumber=x.mine+suffix
+  const result=await x.read()
+  assert.equal(result.to,today)
+  assert.equal(result.requestedTo,'2026-12-14')
+  assert.equal(result.from,'2026-11-01')
+  assert.equal(result.available,17)
+  assert.deepEqual(result.rows.map((r:Row)=>r.amount),[-102,951])
+  assert.ok(result.rows.every((r:Row)=>r.day<=result.to))
+  assert.equal(x.requests.length,5)
+  assert.ok(x.requests[1]!.endsWith('/GEL/2026-11-01/2026-12-14'))
+  assert.ok(!JSON.stringify(result).includes(x.mine))
+ }
+})
+test('BOG: similar looking annotations, wrong IBANs and conflicting currencies cannot pass a closed statement',async()=>{
+ const x=bogReconciliation(new Date('2026-12-14T09:00:00Z'))
+ for(const suffix of ['GEL(840)','GEL(1)','ლარი [978]','GEL(0981)','GEL{123456789}']){
+  x.globalSummary.accountNumber=x.mine+suffix
+  await assert.rejects(x.read(),{message:'bog_qualifier_P',retry:65})
+ }
+ for(const value of [x.third+'GEL(981)',x.mine+'GEL(981]',x.mine+'USD(981)',x.mine+'GEL(981)1',x.mine+'GEL(981)'+x.third]){
+  x.globalSummary.accountNumber=value
+  await assert.rejects(x.read(),/^Error: bog_(?:shape|decorated)_P/)
+ }
+ x.globalSummary.accountNumber=x.mine+' GEL (981)'
+ x.globalSummary.currency='USD'
+ await assert.rejects(x.read(),{message:'bog_currency_P'})
+ assert.ok(!x.requests.some(u=>u.includes('/accounts/')))
+})
+test('BOG: no rolling tolerance for stale periods, extra days, wrong parties or inaccurate totals',async()=>{
+ const asOf=new Date('2026-12-14T09:00:00Z')
+ const cases:[string,(x:ReturnType<typeof bogReconciliation>)=>void][]=[
+  ['period',x=>{x.globalSummary.periodEndDate='2026-12-12'}],
+  ['period',x=>{x.globalSummary.periodStartDate='2026-11-02'}],
+  ['period',x=>{x.dailySummaries.push({date:'2026-12-14',creditSum:0,debitSum:0,entryCount:0})}],
+  ['period',x=>{x.records[1]!.entryDate=x.dailySummaries[1]!.date='2026-12-14'}],
+  ['party',x=>{x.records[0]!.senderDetails={accountNumber:x.third}}],
+  ['totals',x=>{x.globalSummary.creditSum=9.50}],
+  ['daily',x=>{x.dailySummaries.pop()}]
+ ]
+ for(const [reason,change] of cases){
+  const x=bogReconciliation(asOf)
+  x.globalSummary.accountNumber=x.mine+' GEL (981)'
+  change(x)
+  await assert.rejects(x.read(),new RegExp('^Error: bog_'+reason+'_'))
+  assert.ok(!x.requests.some(u=>u.includes('/accounts/')))
+ }
+})
 test('BOG: reconcile exact debit and credit parties against one independent summary after all pages',async()=>{
  const x=bogReconciliation()
  const snap=await x.read()
