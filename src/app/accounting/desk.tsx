@@ -10,7 +10,7 @@ const errors:Record<string,string>={
  choose_account:'ანგარიშის მონაცემები განახლდა. გადატვირთე გვერდი და აირჩიე კონკრეტული ანგარიში.',
  iban_bank:'IBAN სხვა ბანკს ეკუთვნის. შეამოწმე ბანკის არჩევანი.',
  iban_checksum:'IBAN-ის საკონტროლო ციფრები არ ემთხვევა. თავიდან დააკოპირე სრული ნომერი.',
- statement_iban:'ამონაწერში სხვა IBAN აღმოჩნდა. ოპერაციები არ ჩატვირთულა. (BG-01)',
+ statement_iban:'გატარების ნომერი მითითებულ IBAN-ს არ დაემთხვა. განაახლე ამონაწერი შესადარებლად. (BG-01)',
  statement_currency:'ამონაწერის ვალუტა ლარს არ ემთხვევა. ოპერაციები არ ჩატვირთულა. (BG-02)',
  statement_missing:'ამონაწერის ჩანაწერს ანგარიშის ნომერი აკლია. იმპორტი შეჩერდა. (BG-03)',
  statement_masked:'ბანკმა დაფარული ნომერი დააბრუნა. სრული IBAN ვერ შევადარე. (BG-04)',
@@ -26,16 +26,30 @@ const errors:Record<string,string>={
  network:'ბანკთან კავშირი ვერ მოხერხდა. შეამოწმე სერვისის მდგომარეობა.',format:'ბანკის პასუხი ვერ დამუშავდა. მონაცემები არ შეცვლილა.',
  account:'ამონაწერის ანგარიში ან ვალუტა არ ემთხვევა.',locked:'შენახული გასაღები ვერ გაიხსნა. დაუკავშირდი ადმინისტრატორს.'
 }
+const summaryIssue:Record<string,[string,string]>={
+ account:['11','ბანკის შეჯამებაში ანგარიშის ნომერი მითითებულ IBAN-ს არ ემთხვევა. გადაამოწმე არჩეული ლარის ანგარიში ბანკთან.'],
+ missing:['12','ბანკის შეჯამებაში ანგარიშის ნომერი ან ვალუტა არ ჩანს.'],
+ currency:['13','ბანკის შეჯამებაში ვალუტა ლარს არ ემთხვევა.'],
+ period:['14','ბანკის შეჯამების პერიოდი ვერ დავადასტურე.'],
+ totals:['15','ბანკის შეჯამება და ოპერაციების ჯამი ერთმანეთს არ დაემთხვა.'],
+ daily:['16','დღიური თანხები ან ჩანაწერების რაოდენობა ვერ დავადასტურე.'],
+ party:['17','ანგარიში და ჯამები ემთხვევა, თუმცა ყველა გატარების კუთვნილება ვერ დადასტურდა.']
+}
 function fail(code:string){
  if(Object.hasOwn(errors,code))return errors[code]!
- const parts=/^(auth|statement|balance)_(http[0-9]{3}|rate|network|json|limit|provider)$/.exec(code)
+ const match=/^bog_(account|missing|currency|period|totals|daily|party)_([PIROXCNM])$/.exec(code)
+ if(match){
+  const [id,detail]=summaryIssue[match[1]!]!
+  return detail+' ოპერაციები არ ჩატვირთულა. (BG-'+id+'-'+match[2]+')'
+ }
+ const parts=/^(auth|statement|summary|balance)_(http[0-9]{3}|rate|network|json|limit|provider)$/.exec(code)
  if(!parts)return 'მოთხოვნა ვერ შესრულდა. წინა მონაცემები გადაამოწმე.'
  const [,step,reason]=parts
- const label=step==='auth'?'ავტორიზაცია':step==='balance'?'ნაშთის წაკითხვა':'ამონაწერის წაკითხვა'
+ const label=step==='summary'?'ამონაწერის შეჯამების შემოწმება':step==='auth'?'ავტორიზაცია':step==='balance'?'ნაშთის წაკითხვა':'ამონაწერის წაკითხვა'
  if(reason==='rate')return label+' · ბანკის ლიმიტი ამოიწურა. ხელახლა სცადე უკუთვლის დასრულების შემდეგ.'
  if(reason==='network')return label+' · ბანკთან კავშირი შეწყდა. სცადე მოგვიანებით.'
  if(!reason?.startsWith('http'))return label+' · ბანკის პასუხი ვერ დამუშავდა.'
- const info=step==='auth'?'გადაამოწმე API კლიენტის ტიპი, ID და გასაღები.':
+ const info=step==='summary'?'გადაამოწმე თანამშრომლის წვდომა ამონაწერის შეჯამებაზე. გადარიცხვის უფლება საჭირო არ არის.':step==='auth'?'გადაამოწმე API კლიენტის ტიპი, ID და გასაღები.':
    'გადაამოწმე არჩეული ანგარიშის ნომერი და ამ ანგარიშზე შესაბამისი API უფლება.'
  return label+' · HTTP '+reason.slice(4)+' · '+(['http400','http401','http403','http404'].includes(reason)?info:'ბანკმა მოთხოვნა ვერ შეასრულა.')
 }

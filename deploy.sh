@@ -1,5 +1,5 @@
 #!/bin/bash
-# Upgrade an UNDA Accounting v2.1 deployment. No bank login, bank HTTP calls or key rotation.
+# Upgrade an UNDA Accounting v2.2 deployment. No bank login, bank HTTP calls or key rotation.
 set -Eeuo pipefail
 umask 077
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -15,7 +15,7 @@ exec 9>/run/lock/unda-public.lock
 flock -n 9 || stop 'another deployment is running'
 site=/etc/nginx/sites-enabled/unda-sandbox
 unit=/etc/systemd/system/unda-accounts.service
-old=/srv/unda/releases/8982efd0cd66
+old=/srv/unda/releases/e2aebf2a3a7d
 release=/srv/unda/releases/${rev:0:12}
 units=/etc/systemd/system
 vault=/etc/unda-bank-v2
@@ -47,7 +47,7 @@ if [[ "$current" == "$release" ]];then
  cd "$release"
  check_live
  [[ $(sql -c "SELECT count(*) FROM schema_migrations WHERE name='0026_ledger_accounts.sql'") == 1 ]]
- echo "UNDA_ACCOUNTING_V22_READY ${rev:0:12}"
+ echo "UNDA_ACCOUNTING_V23_READY ${rev:0:12}"
  exit
 fi
 [[ "$current" == "$old" && -d "$old/node_modules" && ! -e "$release" ]] || stop 'check current release'
@@ -100,7 +100,7 @@ restore(){
  systemctl restart unda-bank-v2.service || return 1
  systemctl start "$name" || return 1
  check_live || return 1
- echo UNDA_ACCOUNTING_V21_RESTORED
+ echo UNDA_ACCOUNTING_V22_RESTORED
 }
 undo(){
  trap - ERR INT TERM
@@ -126,4 +126,4 @@ systemctl daemon-reload
 systemctl start "$name"
 check_live
 trap - ERR INT TERM
-echo "UNDA_ACCOUNTING_V22_READY ${rev:0:12}"
+echo "UNDA_ACCOUNTING_V23_READY ${rev:0:12}"

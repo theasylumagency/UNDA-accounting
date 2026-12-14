@@ -151,7 +151,7 @@ test('BOG checks every row, keeps full account identity and rejects mismatches b
    return Response.json({totalCount:2,records:[row,{...row,entryId:2,entryAccountNumber,entryCurrency}]})
  },date,undefined,createStatementLimit())
  const failures=[
-   [iban('BG','2')+'GEL','GEL','statement_iban'],[full+'USD','GEL','statement_currency'],
+   [iban('BG','2')+'GEL','GEL','bog_missing_N'],[full+'USD','GEL','statement_currency'],
    [full,'USD','statement_currency'],[null,'GEL','statement_missing'],[full.slice(-16),'GEL','statement_local'],
    ['GE**BG****1234','GEL','statement_masked'],['invalid','GEL','statement_shape']
  ] as const
@@ -196,4 +196,81 @@ test('BOG a parsing failure also consumes a statement slot and does not mask its
  await assert.rejects(read(),{message:'statement_masked',retry:65})
  await assert.rejects(read(),{message:'statement_cooldown',retry:65})
  assert.equal(requests,2)
+})
+
+function bogReconciliation(){
+ const mine=iban('BG','1'),partner=iban('TB','2'),third=iban('BG','3')
+ const req={company,bank:'BOG',credentials:{iban:mine,id:'fixture',secret:'fake'}}
+ const firstDay='2026-11-05'
+ const a={accountNumber:mine},b={accountNumber:partner}
+ const records=[
+  {entryId:31,entryAccountNumber:partner,entryDate:firstDay,entryAmountDebit:1.02,entryAmountCredit:0,senderDetails:a,beneficiaryDetails:b},
+  {entryId:32,entryAccountNumber:partner+' GEL',entryDate:today,entryAmountCredit:'9.51',entryAmountDebit:0,senderDetails:b,beneficiaryDetails:a}]
+ const globalSummary={accountNumber:mine,currency:'GEL',periodStartDate:'2026-11-01T00:00:00+04:00',periodEndDate:today,creditSum:9.51,debitSum:1.02}
+ const dailySummaries=[
+   {date:firstDay,creditSum:0,debitSum:1.02,entryCount:1},
+   {date:today,creditSum:9.51,debitSum:0,entryCount:1}]
+ const requests:string[]=[]
+ const read=(status=200)=>fetchAccount(req,key,async(input:unknown)=>{
+  const url=String(input)
+  requests.push(url)
+  if(url.endsWith('/token'))return Response.json({access_token:'fixture'})
+  if(url.includes('/statement/summary/')){
+   assert.ok(url.endsWith('/summary/'+mine+'/GEL/2026-11-01/'+today))
+   if(status!==200)return new Response('confidential',{status,headers:{'Retry-After':'132'}})
+   return Response.json({globalSummary,dailySummaries})
+  }
+  if(url.includes('/accounts/'))return Response.json({availableBalance:'0.17'})
+  return Response.json({id:91,count:1,totalCount:2,records:[records[url.endsWith('/91/2')?1:0]]})
+ },date,async()=>{},createStatementLimit(()=>0))
+ return {read,globalSummary,dailySummaries,records,requests,partner,mine,third}
+}
+test('BOG: reconcile exact debit and credit parties against one independent summary after all pages',async()=>{
+ const x=bogReconciliation()
+ const snap=await x.read()
+ assert.deepEqual(snap.rows.map((r:Row)=>r.amount),[-102,951])
+ assert.equal(x.requests.length,5)
+ assert.equal(x.requests.filter(url=>url.includes('/summary/')).length,1)
+ assert.ok(x.requests.every(url=>!url.includes(x.partner)))
+ assert.ok(!JSON.stringify(snap).includes(x.partner)&&!JSON.stringify(snap).includes(x.mine))
+ assert.equal(snap.available,17)
+})
+test('BOG: account, period, currency, daily amounts, count and completeness must all be verified',async()=>{
+ const cases:[string,(x:ReturnType<typeof bogReconciliation>)=>void][]=[
+  ['account',x=>{x.globalSummary.accountNumber=x.third}],
+  ['currency',x=>{x.globalSummary.currency='USD'}],
+  ['period',x=>{x.globalSummary.periodStartDate='2026-11-02'}],
+  ['totals',x=>{x.globalSummary.debitSum=1.01}],
+  ['daily',x=>{x.dailySummaries[0]!.entryCount=2}],
+  ['daily',x=>{x.dailySummaries[0]!.debitSum=1.01}],
+  ['daily',x=>{x.dailySummaries.pop()}],
+  ['daily',x=>{x.dailySummaries.push(x.dailySummaries[1]!)}]
+ ]
+ for(const [reason,mutate] of cases){
+  const x=bogReconciliation()
+  mutate(x)
+  await assert.rejects(x.read(),{message:'bog_'+reason+'_P'})
+  assert.equal(x.requests.some(u=>u.includes('/accounts/')),false)
+ }
+})
+test('BOG: a matching summary alone never authorizes a conflicting or ambiguous entry',async()=>{
+ for(const mode of ['N','R','O','C','X','M']){
+  const x=bogReconciliation()
+  for(const [i,r] of x.records.entries()){
+   if(mode==='M'&&i===1)continue
+   r.senderDetails={...r.senderDetails};r.beneficiaryDetails={...r.beneficiaryDetails}
+   const own=i?r.beneficiaryDetails:r.senderDetails,peer=i?r.senderDetails:r.beneficiaryDetails
+   if(mode==='X')own.accountNumber=x.third
+   if(mode==='O')r.entryAccountNumber=x.third
+   if(mode==='C')own.accountNumber=''
+   if(mode==='N'||mode==='M'){r.senderDetails={accountNumber:''};r.beneficiaryDetails={accountNumber:''}}
+   if(mode==='R'){peer.accountNumber=x.mine;own.accountNumber=x.partner}
+  }
+  await assert.rejects(x.read(),{message:'bog_party_'+mode})
+  assert.equal(x.requests.some(u=>u.includes('/accounts/')),false)
+ }
+})
+test('BOG: summary access errors and retry times remain distinct and private',async()=>{
+ await assert.rejects(bogReconciliation().read(403),{message:'summary_http403'})
+ await assert.rejects(bogReconciliation().read(429),{message:'summary_rate',retry:133})
 })

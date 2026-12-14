@@ -27,9 +27,9 @@ npm run build
 
 The database test runs in an empty, in-memory PostgreSQL environment. The bank tests use invented inputs and simulated responses. They never connect to a bank. No credentials are needed to run them.
 
-## Production upgrade from v2.1
+## Production upgrade from v2.2
 
-This release upgrades commit `8982efd0cd6600a0da74967f8db1f91d39500de4`. Run `sudo bash deploy.sh` only from the pinned checkout on that installation. The installer checks the current service, stages the build, runs simulated tests and keeps the old unit and reader for automatic rollback. There is no schema or master key change. The final marker is `UNDA_ACCOUNTING_V22_READY`. Reload an existing tab to use the new form.
+This release upgrades commit `e2aebf2a3a7ddf101740d5b1c42399c4782cf71c`. Run `sudo bash deploy.sh` only from the pinned checkout on that installation. The installer checks the current service, stages the build, runs simulated tests and keeps the old unit and reader for automatic rollback. There is no schema or master key change. The final marker is `UNDA_ACCOUNTING_V23_READY`. Reload an existing tab to use the new form.
 
 The reader reserves each BOG GEL statement for 65 seconds, including unsuccessful initial imports. A longer provider Retry-After extends this deadline. The first-link guard is held in the isolated reader's memory, keyed by company-scoped account digest. It is shared by all tabs and resets if the reader restarts. Existing connections also keep their refresh deadline in the database. Pagination completes within a reservation. The form counts down and clears the secret. No automatic resubmission occurs.
 
@@ -37,7 +37,11 @@ The reader reserves each BOG GEL statement for 65 seconds, including unsuccessfu
 
 The APISecretKey client uses the assigned employee's bank-side API rights. Check statement and balance permissions on each selected GEL account. Transfer or signature rights are unnecessary. After the first successful link the owner may explicitly select that same client for another IBAN. Each link is stored separately. A credential change, removal or rotation in UNDA acts on the selected link. Revoking a shared client at the bank can affect every related link.
 
-Imports compare complete normalized IBANs. GEL annotations are accepted only next to a full matching IBAN. A different IBAN (BG-01), a currency conflict (BG-02), a missing number (BG-03), masking (BG-04), local-only numbers (BG-05) and unknown shapes (BG-06) stop the import. Share only the diagnostic code when reporting a failure. The broker does not forward raw response bodies.
+The [statement endpoint](https://api.bog.ge/docs/bonline/statement/statementV2) distinguishes an entry account, a sender and a beneficiary. The docs do not guarantee that an alternate posting IBAN is a counterparty. The reader always requests the original verified IBAN and GEL. It never follows a returned identifier to a different account.
+
+If an entry has a different full IBAN, the reader fetches one [statement summary](https://api.bog.ge/docs/bonline/statement/summaryV2) for the same account and period after all pages. The original account must match the summary, and the currency, period, total credit and debit, daily sums and daily counts must agree. Every differing entry must also name the selected account in the correct direction (debit sender or credit beneficiary) and exactly identify the differing IBAN as the other party. No partial imports or inferred aliases are permitted. If uncertain, contact the bank to confirm their mapping. Do not override the check based on matching sums alone.
+
+Reconciliation failures indicate a different summary account (BG-11), missing summary fields (BG-12), currency (BG-13), dates (BG-14), totals (BG-15), daily reconciliation (BG-16) or ambiguous parties (BG-17). The suffix describes the differing entries: P is an exact pair, I an invalid checksum, R a reversed side, O only the selected side matches, X a different own-side account, C only the opposite side matches, N insufficient information and M multiple patterns. Only a P result can pass all checks. A missing posting account (BG-03), masked value (BG-04), local number (BG-05), unrecognized format (BG-06) or currency conflict (BG-02) stops the import. Share only the diagnostic code. No raw response data is needed.
 
 Subsequent Social deployments must include this module and its proxy routes. An unmodified Social-only deployment would omit them.
 
