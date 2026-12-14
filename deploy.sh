@@ -1,5 +1,5 @@
 #!/bin/bash
-# Upgrade an existing UNDA Accounting v2 deployment. No bank login, bank HTTP calls or key rotation.
+# Upgrade an UNDA Accounting v2.1 deployment. No bank login, bank HTTP calls or key rotation.
 set -Eeuo pipefail
 umask 077
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -15,7 +15,7 @@ exec 9>/run/lock/unda-public.lock
 flock -n 9 || stop 'another deployment is running'
 site=/etc/nginx/sites-enabled/unda-sandbox
 unit=/etc/systemd/system/unda-accounts.service
-old=/srv/unda/releases/d01bf1e95ef3
+old=/srv/unda/releases/8982efd0cd66
 release=/srv/unda/releases/${rev:0:12}
 units=/etc/systemd/system
 vault=/etc/unda-bank-v2
@@ -47,7 +47,7 @@ if [[ "$current" == "$release" ]];then
  cd "$release"
  check_live
  [[ $(sql -c "SELECT count(*) FROM schema_migrations WHERE name='0026_ledger_accounts.sql'") == 1 ]]
- echo "UNDA_ACCOUNTING_V21_READY ${rev:0:12}"
+ echo "UNDA_ACCOUNTING_V22_READY ${rev:0:12}"
  exit
 fi
 [[ "$current" == "$old" && -d "$old/node_modules" && ! -e "$release" ]] || stop 'check current release'
@@ -75,7 +75,7 @@ cmp -s "$module/db/migrations/0025_accounting.sql" db/migrations/0025_accounting
 tar -C "$old" --exclude='./.next' --exclude='./.env*' --exclude='./.git' --exclude='./*.tsbuildinfo' -cf - . | tar -C "$tmp" -xf -
 for dir in src/app/accounting src/lib/accounting scripts/accounting; do cp -R "$module/$dir/." "$tmp/$dir/"; done
 cp "$module"/tests/accounting*.mts "$tmp/tests/"
-cp "$module/db/migrations/0026_ledger_accounts.sql" "$tmp/db/migrations/"
+cmp -s "$module/db/migrations/0026_ledger_accounts.sql" "$tmp/db/migrations/0026_ledger_accounts.sql" || stop 'unexpected accounting schema'
 chown -R unda:unda "$tmp"
 (
  cd "$tmp"
@@ -90,26 +90,17 @@ chown -R unda:unda "$tmp/.next/cache"
 cmp "$tmp/scripts/accounting/reader.mjs" "$module/scripts/accounting/reader.mjs"
 cmp "$tmp/db/migrations/0026_ledger_accounts.sql" "$module/db/migrations/0026_ledger_accounts.sql"
 sed "s|RELEASE|$release|g" scripts/auth/unda-accounts.service >"$backup/new-unit"
-runapp pg_dump -Fc -d unda >"$backup/before.dump"
-pg_restore -l "$backup/before.dump" >"$backup/manifest"
-for tbl in ledger_rows ledger_connections ledger_notes; do grep -q "TABLE DATA .* $tbl " "$backup/manifest" || stop 'check backup'; done
-migration=0026_ledger_accounts.sql
-# This recovery path never restores an old database on top of live data.
+# Code-only release. No migrations, account writes, or credential changes.
 restore(){
  cd "$old" || return 1
  systemctl stop "$name" || return 1
- local done
- done=$(sql -c "SELECT count(*) FROM schema_migrations WHERE name='$migration'") || return 1
- if [[ "$done" == 1 ]];then
-   sql --single-transaction -c "SET LOCAL lock_timeout='10s'" -f "$release/scripts/accounting/rollback-0026.sql" || return 1
- fi
  install -m 0644 "$backup/unit" "$unit" || return 1
  install -m 0644 "$backup/reader.mjs" "$broker/reader.mjs" || return 1
  systemctl daemon-reload || return 1
  systemctl restart unda-bank-v2.service || return 1
  systemctl start "$name" || return 1
  check_live || return 1
- echo UNDA_ACCOUNTING_V2_RESTORED
+ echo UNDA_ACCOUNTING_V21_RESTORED
 }
 undo(){
  trap - ERR INT TERM
@@ -126,7 +117,6 @@ mv -T "$tmp" "$release"
 cd "$release"
 trap undo ERR INT TERM
 systemctl stop "$name"
-sql --single-transaction -c "SET LOCAL lock_timeout='8s'" -f "db/migrations/$migration" -c "INSERT INTO schema_migrations(name) VALUES ('$migration')"
 sql -c "SELECT connection_id FROM ledger_connections LIMIT 0; SELECT connection_id FROM ledger_rows LIMIT 0"
 install -m 0644 "$module/scripts/accounting/reader.mjs" "$broker/reader.mjs"
 systemctl restart unda-bank-v2.service
@@ -136,4 +126,4 @@ systemctl daemon-reload
 systemctl start "$name"
 check_live
 trap - ERR INT TERM
-echo "UNDA_ACCOUNTING_V21_READY ${rev:0:12}"
+echo "UNDA_ACCOUNTING_V22_READY ${rev:0:12}"

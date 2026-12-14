@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {randomBytes} from 'node:crypto'
-import {fetchAccount,interval} from '../scripts/accounting/reader.mjs'
+import {fetchAccount,interval,createStatementLimit} from '../scripts/accounting/reader.mjs'
 import {analyse,respond,type Row,type Account,type Note} from '../src/lib/accounting/ledger'
 import {salary,amount} from '../src/lib/accounting/money'
 const today='2026-12-13',date=new Date(today+'T10:00Z')
@@ -94,7 +94,7 @@ for(const bank of ['TBC','BOG']){
    return Response.json({id:91,totalCount:2,count:1,records:[{entryId:id,entryAccountNumber:iban,entryDate:today,entryAmountDebit:page?0:1.15,entryAmountCredit:page?1.15:null}]})
   }
  }
- const read=(mode:string,input:object=req)=>fetchAccount(input,key,gateway(mode) as typeof fetch,date)
+ const read=(mode:string,input:object=req)=>fetchAccount(input,key,gateway(mode) as typeof fetch,date,undefined,createStatementLimit())
  test(bank+': two pages, cents, sealed key and no raw credentials',async()=>{
   const snap=await read('normal')
   assert.deepEqual(snap.rows.map((r:Row)=>r.amount),[-115,115]);assert.equal(snap.available,9999)
@@ -116,7 +116,7 @@ test('BOG: separate authentication, statement and balance errors without leaking
   await assert.rejects(fetchAccount(req,key,async()=>{
    if(i++===idx)return new Response('never disclose',{status:idx===0?401:403})
    return Response.json({access_token:'token',totalCount:0,records:[]})
-  },date),{message:code})
+  },date,undefined,createStatementLimit()),{message:code})
  }
 })
 test('BOG: two GEL IBANs share an approved client only by request, sealed separately',async()=>{
@@ -129,14 +129,14 @@ test('BOG: two GEL IBANs share an approved client only by request, sealed separa
   return Response.json({totalCount:1,records:[{entryId:'stable',entryAccountNumber:account+'GEL',entryDate:today,entryAmountCredit:'12.00'}]})
  }
  const base={bank:'BOG',company}
- const first=await fetchAccount({...base,credentials:{iban:'IBAN: '+number.slice(0,4)+'-'+number.slice(4)+' GEL',id:'demo',secret:'fake'}},key,gateway(number),date)
+ const first=await fetchAccount({...base,credentials:{iban:'IBAN: '+number.slice(0,4)+'-'+number.slice(4)+' GEL',id:'demo',secret:'fake'}},key,gateway(number),date,undefined,createStatementLimit())
  const request={...base,sealed:first.sealed,storedAccount:first.account,newIban:second,existing:[first.account]}
- const next=await fetchAccount(request,key,gateway(second),date)
+ const next=await fetchAccount(request,key,gateway(second),date,undefined,createStatementLimit())
  assert.notEqual(first.sealed,next.sealed)
  assert.notEqual(first.rows[0].ref,next.rows[0].ref)
- await assert.rejects(fetchAccount({...request,newIban:number},key,gateway(number),date),/duplicate/)
- await assert.rejects(fetchAccount({...request,newIban:second+'USD'},key,gateway(second),date),/iban/)
- assert.deepEqual(await fetchAccount({...base,sealed:next.sealed},key,gateway(second),date),next)
+ await assert.rejects(fetchAccount({...request,newIban:number},key,gateway(number),date,undefined,createStatementLimit()),/duplicate/)
+ await assert.rejects(fetchAccount({...request,newIban:second+'USD'},key,gateway(second),date,undefined,createStatementLimit()),/iban/)
+ assert.deepEqual(await fetchAccount({...base,sealed:next.sealed},key,gateway(second),date,undefined,createStatementLimit()),next)
 })
 
 test('BOG checks every row, keeps full account identity and rejects mismatches before reading a balance',async()=>{
@@ -149,7 +149,7 @@ test('BOG checks every row, keeps full account identity and rejects mismatches b
    if(url.includes('/accounts/')){balanceCalls++;return Response.json({availableBalance:12})}
    const row={entryAccountNumber:full,entryDate:today,entryAmountDebit:'5.00',entryId:1}
    return Response.json({totalCount:2,records:[row,{...row,entryId:2,entryAccountNumber,entryCurrency}]})
- },date)
+ },date,undefined,createStatementLimit())
  const failures=[
    [iban('BG','2')+'GEL','GEL','statement_iban'],[full+'USD','GEL','statement_currency'],
    [full,'USD','statement_currency'],[null,'GEL','statement_missing'],[full.slice(-16),'GEL','statement_local'],
@@ -161,4 +161,39 @@ test('BOG checks every row, keeps full account identity and rejects mismatches b
    assert.equal((await read(form,'gel ')).rows.length,2)
  }
  assert.equal((await read(full,981)).rows.length,2)
+})
+
+test('BOG first link honours Retry-After across tabs without saving a credential or slowing a different account',async()=>{
+ let now=0,statements=0,tokens=0
+ const gate=createStatementLimit(()=>now)
+ const read=(number:string)=>fetchAccount({company,bank:'BOG',credentials:{iban:number,id:'dummy',secret:'dummy'}},key,async(input:unknown)=>{
+   const url=String(input)
+   if(url.endsWith('/token')){tokens++;return Response.json({access_token:'fake'})}
+   if(url.includes('/accounts/'))return Response.json({availableBalance:10})
+   statements++
+   if(statements===1)return new Response('',{status:429,headers:{'Retry-After':'110'}})
+   return Response.json({totalCount:0,records:[]})
+ },date,undefined,gate)
+ const number=iban('BG')
+ await assert.rejects(read(number),{message:'statement_rate',retry:111})
+ now=61000
+ await assert.rejects(read(number+' GEL'),{message:'statement_cooldown',retry:50})
+ assert.equal(statements,1);assert.equal(tokens,1)
+ await read(iban('BG','1'))
+ now=111000
+ await read(number)
+ await assert.rejects(read(number),{message:'statement_cooldown',retry:65})
+ assert.equal(statements,3)
+})
+test('BOG a parsing failure also consumes a statement slot and does not mask its original diagnostic',async()=>{
+ const gate=createStatementLimit(()=>0)
+ let requests=0
+ const read=()=>fetchAccount({company,bank:'BOG',credentials:{iban:iban('BG'),id:'dummy',secret:'dummy'}},key,async(input:unknown)=>{
+  requests++
+  if(String(input).endsWith('/token'))return Response.json({access_token:'fake'})
+  return Response.json({totalCount:1,records:[{entryAccountNumber:'***'}]})
+ },date,undefined,gate)
+ await assert.rejects(read(),{message:'statement_masked',retry:65})
+ await assert.rejects(read(),{message:'statement_cooldown',retry:65})
+ assert.equal(requests,2)
 })

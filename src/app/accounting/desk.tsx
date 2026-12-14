@@ -3,8 +3,9 @@ import {useRouter} from 'next/navigation'
 import {useEffect,useState,useRef} from 'react'
 import {categories,states,gel,names,formatMonth,monthShift,type Bank,type Case,type Dashboard,type Entry} from '../../lib/accounting/ledger'
 import {amount,salary} from '../../lib/accounting/money'
-import {Chat,LinkBank,type Run} from './dialog'
+import {Chat,LinkBank,Refresh,type Run} from './dialog'
 const errors:Record<string,string>={
+ statement_cooldown:'ამ ანგარიშზე ამონაწერი ცოტა ხნის წინ მოითხოვე. ბანკში განმეორებითი მოთხოვნა არ გაგზავნილა.',
  duplicate:'ეს ანგარიში უკვე დამატებულია. განახლება ან ხელახლა დაკავშირება მის ბარათზე შეგიძლია.',
  choose_account:'ანგარიშის მონაცემები განახლდა. გადატვირთე გვერდი და აირჩიე კონკრეტული ანგარიში.',
  iban_bank:'IBAN სხვა ბანკს ეკუთვნის. შეამოწმე ბანკის არჩევანი.',
@@ -31,7 +32,7 @@ function fail(code:string){
  if(!parts)return 'მოთხოვნა ვერ შესრულდა. წინა მონაცემები გადაამოწმე.'
  const [,step,reason]=parts
  const label=step==='auth'?'ავტორიზაცია':step==='balance'?'ნაშთის წაკითხვა':'ამონაწერის წაკითხვა'
- if(reason==='rate')return label+' · ბანკის ლიმიტი ამოიწურა. დაელოდე მინიმუმ ერთ წუთს.'
+ if(reason==='rate')return label+' · ბანკის ლიმიტი ამოიწურა. ხელახლა სცადე უკუთვლის დასრულების შემდეგ.'
  if(reason==='network')return label+' · ბანკთან კავშირი შეწყდა. სცადე მოგვიანებით.'
  if(!reason?.startsWith('http'))return label+' · ბანკის პასუხი ვერ დამუშავდა.'
  const info=step==='auth'?'გადაამოწმე API კლიენტის ტიპი, ID და გასაღები.':
@@ -44,7 +45,7 @@ function dateTime(s:string){return new Date(s).toLocaleString('ka-GE',{dateStyle
 async function post(company:string,params:Record<string,unknown>){
  const response=await fetch('/accounting/action',{method:'POST',cache:'no-store',redirect:'error',mode:'same-origin',headers:{'Content-Type':'application/json','X-UNDA':'accounting'},body:JSON.stringify({...params,company})})
  if(response.status===401||response.status===403){document.body.replaceChildren();location.replace('/accounting');throw Error()}
- return await response.json() as {view?:Dashboard;failure?:string}
+ return await response.json() as {view?:Dashboard;failure?:string;retryAfter?:number}
 }
 function hypothetical(entry:Entry):Case{
  return {subject:'ოპერაციის კატეგორია',reason:entry.why,question:'რომელ ჯგუფს მიეკუთვნება?',state:'ask',history:[],key:'type:'+entry.ref,kind:'type',ref:entry.ref,day:entry.day,fp:entry.fp,evidence:[]}
@@ -56,13 +57,16 @@ export function Desk({company,companies}:{company:string;companies:{id:string;na
  const [query,filter]=useState(''),[state,byState]=useState('open'),[period,periodOf]=useState('all'),[more,limit]=useState(60)
  const [accountFilter,filterAccount]=useState('')
  const inFlight=useRef(false)
- const run:Run=async input=>{
+ const run:Run=async (input,onWait)=>{
   if(inFlight.current)return false
   inFlight.current=true;working(true);message('')
   try{
    const data=await post(company,input)
    if(data.view)show(data.view)
-   if(data.failure){message(fail(data.failure));return false}
+   if(data.failure){
+    if(data.retryAfter&&data.retryAfter>0)onWait?.(data.retryAfter)
+    message(fail(data.failure));return false
+   }
    return true
   }catch{message(fail('service'));return false}
   finally{inFlight.current=false;working(false)}
@@ -131,7 +135,7 @@ export function Desk({company,companies}:{company:string;companies:{id:string;na
      <p>{dateTime(a.at)}<br/>{a.from} — {a.to}</p>
      {a.error&&<p role="alert">ძველი ნაშთი · {fail(a.error)}</p>}
      {owner&&<div className="ac-tools">
-      {a.connected&&<button className="ac-primary" disabled={busy} onClick={()=>run({op:'sync',bank,connection:a.connection})}>განახლება</button>}
+      {a.connected&&<Refresh retry={a.retry} busy={busy} start={()=>run({op:'sync',bank,connection:a.connection})}/>}
       <button className="ac-sub" disabled={busy} onClick={()=>{link({bank,connection:a.connection});message('')}}>{a.connected?'გასაღების შეცვლა':'ხელახლა დაკავშირება'}</button>
       {a.connected&&<button className="ac-danger" disabled={busy} onClick={()=>{if(confirm(labelFor(a.connection)+' · გავთიშო მხოლოდ ეს ანგარიში? მისი გასაღები წაიშლება. სხვა ანგარიშები, ოპერაციები და პასუხები შენარჩუნდება.'))void run({op:'disconnect',bank,connection:a.connection,confirm:true})}}>გათიშვა</button>}
      </div>}

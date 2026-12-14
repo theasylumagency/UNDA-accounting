@@ -90,7 +90,7 @@ export async function action(pool:Pool,user:User,input:Record<string,unknown>,re
    await db.query('COMMIT');return {view}
   }
   check((await db.query('SELECT pg_try_advisory_xact_lock(hashtextextended($1,927)) AS ok',[c])).rows[0].ok,'busy')
-  let failure=''
+  let failure='',retryAfter=0
   let linkId:string|null=null
   if(op==='reply'){
    const {view,rows}=await loadBook(db,g)
@@ -111,8 +111,8 @@ export async function action(pool:Pool,user:User,input:Record<string,unknown>,re
    await db.query('UPDATE ledger_companies SET title=$2 WHERE id=$1',[c,g.title])
   }else{
    check(g.role==='owner'&&(bank==='TBC'||bank==='BOG')&&['connect','sync','disconnect'].includes(op))
-   const links=(await db.query<{id:string;sealed:string|null;account_hash:string;wait:boolean}>(`
-     SELECT connection_id::text id,sealed,account_hash,retry_at>clock_timestamp() AS wait
+   const links=(await db.query<{id:string;sealed:string|null;account_hash:string;wait:number}>(`
+     SELECT connection_id::text id,sealed,account_hash,GREATEST(0,ceil(extract(epoch FROM retry_at-clock_timestamp())))::float8 AS wait
      FROM ledger_connections WHERE company_id=$1 AND bank=$2 FOR UPDATE`,[c,bank])).rows
    const old=links.find(x=>x.id===input.connection)
    // A stale browser must never pick one of several accounts implicitly.
@@ -127,7 +127,11 @@ export async function action(pool:Pool,user:User,input:Record<string,unknown>,re
     const reuse=input.reuse!=null
     if(reuse)check(op==='connect'&&!old&&bank==='BOG'&&source?.sealed,'credentials')
     if(op==='connect')check((reuse?[input.iban]:[input.id,input.secret,input.iban]).every(v=>typeof v==='string'&&v.length>0&&v.length<=2048),'credentials')
-    check(!old?.wait,'cooldown')
+    if(old?.wait){
+     const {view}=await loadBook(db,g)
+     await db.query('COMMIT')
+     return {view,failure:'cooldown',retryAfter:old.wait}
+    }
     const secrets=op==='sync'?{sealed:old!.sealed,storedAccount:old!.account_hash}:
       reuse?{sealed:source!.sealed,storedAccount:source!.account_hash,newIban:input.iban}:
       {credentials:{id:input.id,secret:input.secret,iban:input.iban}}
@@ -135,7 +139,8 @@ export async function action(pool:Pool,user:User,input:Record<string,unknown>,re
     check((await grants(db,user)).some(x=>x.company===c&&x.role==='owner'),'access')
     if('error' in snapshot){
      failure=snapshot.error
-     if(old&&op==='sync')await db.query("UPDATE ledger_connections SET error_code=$3,retry_at=clock_timestamp()+$4::int*interval '1 second' WHERE company_id=$1 AND bank=$2 AND connection_id=$5",[c,bank,failure,Math.max(snapshot.retry||0,bank==='BOG'?65:15),linkId])
+     retryAfter=Number.isSafeInteger(snapshot.retry)&&snapshot.retry>0?snapshot.retry:0
+     if(old&&op==='sync')await db.query("UPDATE ledger_connections SET error_code=$3,retry_at=clock_timestamp()+$4::bigint*interval '1 second' WHERE company_id=$1 AND bank=$2 AND connection_id=$5",[c,bank,failure,Math.max(snapshot.retry||0,bank==='BOG'?65:15),linkId])
     }else{
      check(!old||old.account_hash===snapshot.account,'different')
      check(!links.some(x=>x.id!==linkId&&x.account_hash===snapshot.account),'duplicate')
@@ -146,6 +151,6 @@ export async function action(pool:Pool,user:User,input:Record<string,unknown>,re
   await db.query('INSERT INTO ledger_audit(company_id,actor,event,bank,connection_id) VALUES($1,$2,$3,$4,$5)',[c,user.id,failure?'failed':op,bank==='TBC'||bank==='BOG'?bank:null,linkId])
   const {view}=await loadBook(db,g)
   await db.query('COMMIT')
-  return {view,failure}
+  return {view,failure,retryAfter}
  }catch(e){await db.query('ROLLBACK');throw e}finally{db.release()}
 }

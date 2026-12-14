@@ -3,7 +3,30 @@ import {useRef,useEffect,useState} from 'react'
 import {categories,states,gel,names,monthShift,formatMonth,type Bank,type Dashboard,type Entry,type Case,type Category} from '../../lib/accounting/ledger'
 type Speech={lang:string;start():void;abort():void;onresult:(e:{results:{transcript:string}[][]})=>void;onerror:()=>void;onend:()=>void}
 type Browser=Window & {SpeechRecognition?:new()=>Speech;webkitSpeechRecognition?:new()=>Speech}
-export type Run=(input:Record<string,unknown>)=>Promise<boolean>
+export type Run=(input:Record<string,unknown>,onWait?:(seconds:number)=>void)=>Promise<boolean>
+function secondsLeft(until:number){
+ return Math.max(0,Math.ceil((until-Date.now())/1000))
+}
+function useRetrySeconds(until:number){
+ const [seconds,tick]=useState(()=>secondsLeft(until))
+ useEffect(()=>{
+  function update(){tick(secondsLeft(until))}
+  const timer=setInterval(()=>{
+   update()
+   if(!secondsLeft(until))clearInterval(timer)
+  },500)
+  const first=setTimeout(update,0)
+  return ()=>{clearTimeout(first);clearInterval(timer)}
+ },[until])
+ return seconds
+}
+export function Refresh({retry,busy,start}:{retry:string|null;busy:boolean;start:()=>void}){
+ const seconds=useRetrySeconds(retry?Date.parse(retry)||0:0)
+ return <button className="ac-primary" disabled={busy||seconds>0} onClick={start}>
+  {seconds>0?'განახლება · '+seconds+' წმ':'განახლება'}
+ </button>
+}
+
 export function Modal({close,children,title,busy}:{close:()=>void;children:React.ReactNode;title:string;busy:boolean}){
  const ref=useRef<HTMLDialogElement>(null)
  useEffect(()=>{const d=ref.current!;d.showModal();return()=>d.close()},[])
@@ -15,6 +38,8 @@ export function LinkBank({bank,run,busy,close,connection,accounts,labelFor}:{ban
  const tbc=bank==='TBC'
  const linked=accounts.filter(x=>x.bank===bank&&x.connected)
  const [reuse,choose]=useState('')
+ const [until,setUntil]=useState(0)
+ const seconds=useRetrySeconds(until)
  return <Modal title={connection?labelFor(connection):names[bank]} close={close} busy={busy}>
   <p>მიუთითე კომპანიის ლარის ანგარიში. საჭიროა მხოლოდ ნაშთისა და ამონაწერის წაკითხვა.</p>
   {!tbc&&<details className="ac-how"><summary>როგორ გავმართო კავშირი საქართველოს ბანკში?</summary>
@@ -25,14 +50,15 @@ export function LinkBank({bank,run,busy,close,connection,accounts,labelFor}:{ban
   <a className="ac-link" href={tbc?'https://developers.tbcbank.ge/docs/bis-production-environment':'https://bonline.bog.ge/admin/api/'} target="_blank" rel="noopener noreferrer">{tbc?'როგორ მივიღო წვდომა':'ბანკის API ინტეგრაციის გახსნა'}</a>
   <form autoComplete="off" onSubmit={async e=>{
    e.preventDefault()
+   if(busy||secondsLeft(until)>0)return
    const el=e.currentTarget,form=new FormData(el)
    const credentials=reuse?{reuse}:{id:String(form.get('client')).trim(),secret:String(form.get('key')).trim()}
    const key=el.querySelector<HTMLInputElement>('[name=key]')
    if(key)key.value=''
-   const ok=await run({op:'connect',bank,connection,iban:String(form.get('iban')).trim(),...credentials})
+   const ok=await run({op:'connect',bank,connection,iban:String(form.get('iban')).trim(),...credentials},delay=>setUntil(Date.now()+delay*1000))
    if(ok){el.reset();close()}
   }}>
-   <label>IBAN · GEL<input name="iban" autoComplete="off" spellCheck={false} maxLength={48} placeholder={tbc?'GE•• TB…':'GE•• BG…'} required/></label>
+   <label>IBAN · GEL<input name="iban" onChange={()=>setUntil(0)} autoComplete="off" spellCheck={false} maxLength={48} placeholder={tbc?'GE•• TB…':'GE•• BG…'} required/></label>
    {!tbc&&!connection&&linked.length>0&&<label>API კლიენტი<select value={reuse} onChange={e=>choose(e.target.value)} disabled={busy}>
     <option value="">შევიყვან ID-ს და გასაღებს</option>
     {linked.map(x=><option key={x.connection} value={x.connection}>{labelFor(x.connection)} · იგივე კლიენტი</option>)}
@@ -42,7 +68,8 @@ export function LinkBank({bank,run,busy,close,connection,accounts,labelFor}:{ban
     <label>Client Secret<input type="password" name="key" autoComplete="new-password" maxLength={2048} required/></label>
    </>}
    <p>გასაღები დაშიფრულად შეინახება. ჩაიტვირთება წინა და მიმდინარე თვის ოპერაციები. გადარიცხვა გამორთულია.</p>
-   <button className="ac-primary" disabled={busy}>{busy?'ბანკს ვუკავშირდები…':connection?'კავშირის განახლება':'ანგარიშის დაკავშირება'}</button>
+   <button className="ac-primary" disabled={busy||seconds>0}>{busy?'ბანკს ვუკავშირდები…':seconds>0?'ხელახლა ცდა · '+seconds+' წმ':connection?'კავშირის განახლება':'ანგარიშის დაკავშირება'}</button>
+   {until>0&&<small>{seconds>0?'მოთხოვნა ავტომატურად არ განმეორდება.':'ლოდინი დასრულდა.'}{!reuse&&' ხელახლა ცდისთვის შეიყვანე იგივე გასაღები.'}</small>}
   </form><div id="ledger-feedback" role="alert"/>
  </Modal>
 }

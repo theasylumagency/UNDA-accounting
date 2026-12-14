@@ -27,11 +27,11 @@ npm run build
 
 The database test runs in an empty, in-memory PostgreSQL environment. The bank tests use invented inputs and simulated responses. They never connect to a bank. No credentials are needed to run them.
 
-## Production upgrade from v2
+## Production upgrade from v2.1
 
-This checkout upgrades the combined app from commit `d01bf1e95ef31c4aee5290452426a7fd0c000c75`. Only run `sudo bash deploy.sh` from a clean, pinned checkout. The previous release must already be serving the app. The installer validates existing services, prepares a separate build, tests simulated bank data, checks the database backup and performs a short cutover. Migration 0026 assigns each existing account its own identifier without changing its encrypted credentials, transaction references, or notes. A failed cutover attempts automatic rollback. The old single-account schema cannot represent multiple accounts at one bank. The migration reversal deliberately fails if there are already multiple accounts. Do not use the previous installer after the upgrade.
+This release upgrades commit `8982efd0cd6600a0da74967f8db1f91d39500de4`. Run `sudo bash deploy.sh` only from the pinned checkout on that installation. The installer checks the current service, stages the build, runs simulated tests and keeps the old unit and reader for automatic rollback. There is no schema or master key change. The final marker is `UNDA_ACCOUNTING_V22_READY`. Reload an existing tab to use the new form.
 
-A successful upgrade ends with `UNDA_ACCOUNTING_V21_READY`. Reload any older tabs before using the account picker. No credentials are needed during deployment. Keep all access keys and statement data outside this repository.
+The reader reserves each BOG GEL statement for 65 seconds, including unsuccessful initial imports. A longer provider Retry-After extends this deadline. The first-link guard is held in the isolated reader's memory, keyed by company-scoped account digest. It is shared by all tabs and resets if the reader restarts. Existing connections also keep their refresh deadline in the database. Pagination completes within a reservation. The form counts down and clears the secret. No automatic resubmission occurs.
 
 ### Bank of Georgia
 

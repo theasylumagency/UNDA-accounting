@@ -38,10 +38,17 @@ test('Postgres: membership, isolation, atomic imports, refresh, replies, revoke'
  assert.deepEqual((await action(pool,user,{op:'view',company})).view?.accounts,[])
  await action(pool,user,{op:'accounting',company})
  assert.equal((await grants(pool,user))[0]?.last,'accounting')
+ const limited=await action(pool,user,{...inp,bank:'BOG'},async()=>({error:'statement_rate',retry:118}))
+ assert.equal(limited.retryAfter,118)
+ assert.equal(limited.view?.accounts.length,0)
+ assert.equal((await db.query('SELECT count(*)::int n FROM ledger_connections')).rows[0].n,0)
  const first=(await action(pool,user,inp,capture)).view!
  assert.equal(first.entries.length,1)
  assert.ok(!JSON.stringify(first).includes('opaque-marker'))
  const connection=first.accounts[0]!.connection
+ const paused=await action(pool,user,{company,op:'sync',bank:'TBC',connection},async()=>{throw Error('must not call bank')})
+ assert.equal(paused.failure,'cooldown')
+ assert.ok((paused.retryAfter??0)>0)
  const c=first.cases[0]!
  const msg={op:'reply',company,key:c.key,last:'',fp:c.fp,answer:'ოფისის ქირა',remember:true}
  const second=(await action(pool,user,msg)).view!
